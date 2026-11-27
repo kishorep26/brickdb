@@ -708,3 +708,40 @@ func (db *DB) CheckIntegrity() error {
 	}
 	return nil
 }
+
+// Describe returns a human-readable description of a table's columns and
+// indexes (used by the REPL's \d command).
+func (db *DB) Describe(name string) (string, error) {
+	t := db.mgr.Begin()
+	defer func() { _ = t.Commit(); db.mgr.Locks.Release(t.ID()) }()
+	if err := db.mgr.Locks.Lock(t.ID(), txn.Shared); err != nil {
+		return "", err
+	}
+	tb, ok := db.cat.Table(name)
+	if !ok {
+		return "", fmt.Errorf("table %q does not exist", name)
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "Table %q (heap starts at page %d)\n", tb.Name, tb.Heap)
+	for _, c := range tb.Columns {
+		null := ""
+		if c.NotNull {
+			null = " NOT NULL"
+		}
+		fmt.Fprintf(&b, "  %-20s %s%s\n", c.Name, c.Type, null)
+	}
+	if len(tb.Indexes) > 0 {
+		b.WriteString("Indexes:\n")
+		for _, ix := range tb.Indexes {
+			kind := "btree"
+			switch {
+			case ix.Primary:
+				kind = "PRIMARY KEY, btree"
+			case ix.Unique:
+				kind = "UNIQUE, btree"
+			}
+			fmt.Fprintf(&b, "  %s %s (%s) root page %d\n", ix.Name, kind, ix.Column, ix.Root)
+		}
+	}
+	return b.String(), nil
+}

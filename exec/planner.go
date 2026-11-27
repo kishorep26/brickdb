@@ -122,26 +122,42 @@ func (p *Planner) PlanAccess(t *catalog.Table, where sql.Expr) (RIDSource, error
 
 func (p *Planner) access(it fromItem, cs []sql.Expr) (RIDSource, error) {
 	sc := &scope{cols: it.cols}
-	filter, err := compilePred(cs, sc)
-	if err != nil {
-		return nil, err
-	}
-	var best *IndexScan
+	var best *catalog.Index
+	var bestLo, bestHi bound
+	var bestUsed map[int]bool
 	bestEq := false
 	for _, ix := range it.table.Indexes {
-		lo, hi, eq := indexBounds(ix, it, cs, sc)
+		lo, hi, eq, used := indexBounds(ix, it, cs, sc)
 		if lo.key == nil && hi.key == nil {
 			continue
 		}
 		if best == nil || (eq && !bestEq) {
-			best = &IndexScan{pool: p.Pool, table: it.table, index: ix, ref: it.ref, lo: lo, hi: hi, filter: filter}
-			bestEq = eq
+			best, bestLo, bestHi, bestEq, bestUsed = ix, lo, hi, eq, used
 		}
 	}
-	if best != nil {
-		return best, nil
+	if best == nil {
+		filter, err := compilePred(cs, sc)
+		if err != nil {
+			return nil, err
+		}
+		return &SeqScan{pool: p.Pool, table: it.table, ref: it.ref, filter: filter}, nil
 	}
-	return &SeqScan{pool: p.Pool, table: it.table, ref: it.ref, filter: filter}, nil
+	// Conjuncts fully captured by the index range need no residual check.
+	var residual []sql.Expr
+	for i, e := range cs {
+		if !bestUsed[i] {
+			residual = append(residual, e)
+		}
+	}
+	filter, err := compilePred(residual, sc)
+	if err != nil {
+		return nil, err
+	}
+	// Compile every conjunct anyway so errors (e.g. unknown columns) surface.
+	if _, err := compilePred(cs, sc); err != nil {
+		return nil, err
+	}
+	return &IndexScan{pool: p.Pool, table: it.table, index: best, ref: it.ref, lo: bestLo, hi: bestHi, filter: filter}, nil
 }
 
 func isConst(e sql.Expr) bool {
@@ -150,7 +166,8 @@ func isConst(e sql.Expr) bool {
 
 // indexBounds derives the tightest key range on ix from conjuncts of the
 // form "col op constant" or "col BETWEEN c1 AND c2".
-func indexBounds(ix *catalog.Index, it fromItem, cs []sql.Expr, sc *scope) (lo, hi bound, eq bool) {
+func indexBounds(ix *catalog.Index, it fromItem, cs []sql.Expr, sc *scope) (lo, hi bound, eq bool, used map[int]bool) {
+	used = map[int]bool{}
 	colType := it.table.Columns[ix.Col].Type
 	isCol := func(e sql.Expr) bool {
 		c, ok := e.(*sql.ColumnRef)
@@ -192,7 +209,7 @@ func indexBounds(ix *catalog.Index, it fromItem, cs []sql.Expr, sc *scope) (lo, 
 		}
 	}
 	flip := map[string]string{"=": "=", "<": ">", "<=": ">=", ">": "<", ">=": "<="}
-	for _, e := range cs {
+	for ci, e := range cs {
 		switch e := e.(type) {
 		case *sql.Binary:
 			op, ok := flip[e.Op]
@@ -212,6 +229,7 @@ func indexBounds(ix *catalog.Index, it fromItem, cs []sql.Expr, sc *scope) (lo, 
 			if !ok {
 				continue
 			}
+			used[ci] = true
 			switch op {
 			case "=":
 				tightenLo(k, text, true)
@@ -230,16 +248,19 @@ func indexBounds(ix *catalog.Index, it fromItem, cs []sql.Expr, sc *scope) (lo, 
 			if e.Not || !isCol(e.X) || !isConst(e.Lo) || !isConst(e.Hi) {
 				continue
 			}
-			if k, text, ok := constKey(e.Lo); ok {
-				tightenLo(k, text, true)
+			lk, ltext, lok := constKey(e.Lo)
+			hk, htext, hok := constKey(e.Hi)
+			if lok {
+				tightenLo(lk, ltext, true)
 			}
-			if k, text, ok := constKey(e.Hi); ok {
-				tightenHi(k, text, true)
+			if hok {
+				tightenHi(hk, htext, true)
 			}
+			used[ci] = lok && hok
 		}
 	}
 	eq = eq && lo.key != nil && hi.key != nil && bytes.Equal(lo.key, hi.key)
-	return lo, hi, eq
+	return lo, hi, eq, used
 }
 
 // PlanSelect plans a SELECT query.
