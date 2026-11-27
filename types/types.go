@@ -64,11 +64,17 @@ type Value struct {
 	B bool
 }
 
-// Constructors.
-func NewInt(i int64) Value     { return Value{T: Int, I: i} }
+// NewInt returns an INTEGER value.
+func NewInt(i int64) Value { return Value{T: Int, I: i} }
+
+// NewFloat returns a FLOAT value.
 func NewFloat(f float64) Value { return Value{T: Float, F: f} }
-func NewText(s string) Value   { return Value{T: Text, S: s} }
-func NewBool(b bool) Value     { return Value{T: Bool, B: b} }
+
+// NewText returns a TEXT value.
+func NewText(s string) Value { return Value{T: Text, S: s} }
+
+// NewBool returns a BOOLEAN value.
+func NewBool(b bool) Value { return Value{T: Bool, B: b} }
 
 // IsNull reports whether v is NULL.
 func (v Value) IsNull() bool { return v.T == Null }

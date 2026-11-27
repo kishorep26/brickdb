@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-// Lock modes.
+// Mode is a lock mode.
 type Mode int
 
 // Lock modes, ordered by strength.

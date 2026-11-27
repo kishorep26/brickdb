@@ -1,0 +1,8 @@
+{
+  "headers": [
+    {
+      "source": "/brickdb.wasm",
+      "headers": [{ "key": "Content-Type", "value": "application/wasm" }]
+    }
+  ]
+}

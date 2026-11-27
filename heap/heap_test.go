@@ -50,7 +50,7 @@ func TestHeapInsertScanDelete(t *testing.T) {
 			}
 			delete(model, rid)
 		case 1:
-			nv := append(v, bytes.Repeat([]byte("y"), rng.Intn(500))...)
+			nv := append(append([]byte(nil), v...), bytes.Repeat([]byte("y"), rng.Intn(500))...)
 			nrid, err := h.Update(m, rid, nv)
 			if err != nil {
 				t.Fatal(err)

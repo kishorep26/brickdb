@@ -372,7 +372,6 @@ type Iterator struct {
 	vals [][]byte
 	pos  int
 	next storage.PageID
-	err  error
 }
 
 // Seek returns an iterator positioned at the first key >= start (or the first

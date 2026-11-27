@@ -104,7 +104,7 @@ func Lex(input string) ([]Token, error) {
 					continue
 				}
 				r, size := utf8.DecodeRuneInString(input[i:])
-				if r == utf8.RuneError || !(unicode.IsLetter(r) || unicode.IsDigit(r)) {
+				if r == utf8.RuneError || (!unicode.IsLetter(r) && !unicode.IsDigit(r)) {
 					break
 				}
 				i += size

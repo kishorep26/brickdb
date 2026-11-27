@@ -266,12 +266,14 @@ type Delete struct {
 	Where Expr
 }
 
-// Begin, Commit and Rollback control explicit transactions.
-type (
-	Begin    struct{}
-	Commit   struct{}
-	Rollback struct{}
-)
+// Begin starts an explicit transaction.
+type Begin struct{}
+
+// Commit commits the current transaction.
+type Commit struct{}
+
+// Rollback aborts the current transaction.
+type Rollback struct{}
 
 // Explain shows the plan of a statement instead of running it.
 type Explain struct{ Stmt Statement }

@@ -206,7 +206,7 @@ func TestCrashRecovery(t *testing.T) {
 			}
 			func() {
 				defer func() {
-					if r := recover(); r != crashed {
+					if r, _ := recover().(error); !errors.Is(r, crashed) {
 						t.Fatalf("expected injected crash, got %v", r)
 					}
 				}()

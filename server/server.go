@@ -119,14 +119,14 @@ type conn struct {
 }
 
 func (s *Server) handle(nc net.Conn, id uint32) {
-	defer nc.Close()
+	defer func() { _ = nc.Close() }()
 	c := &conn{c: nc, r: bufio.NewReader(nc), w: bufio.NewWriter(nc)}
 	if err := c.startup(id); err != nil {
 		s.Logger.Printf("conn %d: startup: %v", id, err)
 		return
 	}
 	c.ss = s.db.NewSession()
-	defer c.ss.Close()
+	defer func() { _ = c.ss.Close() }()
 	s.Logger.Printf("conn %d: ready", id)
 	inError := false // extended protocol: skip until Sync after an error
 	for {

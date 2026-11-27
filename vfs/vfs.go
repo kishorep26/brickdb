@@ -70,9 +70,8 @@ func (OS) Rename(oldName, newName string) error {
 	if err != nil {
 		return err
 	}
-	defer d.Close()
 	_ = d.Sync() // best effort: some platforms do not support syncing directories
-	return nil
+	return d.Close()
 }
 
 // Remove implements FS.

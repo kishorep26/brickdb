@@ -204,7 +204,7 @@ func (sh *shell) meta(cmd string) bool {
 	case `\q`, `\quit`:
 		return false
 	case `\?`, `\h`, `\help`:
-		fmt.Fprint(sh.out, `Meta commands:
+		_, _ = fmt.Fprint(sh.out, `Meta commands:
   \dt            list tables
   \d TABLE       describe a table
   \timing        toggle query timing
@@ -223,18 +223,18 @@ EXPLAIN, CHECKPOINT, SHOW TABLES.
 		}
 		d, err := sh.db.Describe(fields[1])
 		if err != nil {
-			fmt.Fprintln(sh.out, "ERROR:", err)
+			_, _ = fmt.Fprintln(sh.out, "ERROR:", err)
 			sh.failed = true
 			break
 		}
-		fmt.Fprint(sh.out, d)
+		_, _ = fmt.Fprint(sh.out, d)
 	case `\timing`:
 		sh.timing = !sh.timing
-		fmt.Fprintf(sh.out, "Timing is %s.\n", map[bool]string{true: "on", false: "off"}[sh.timing])
+		_, _ = fmt.Fprintf(sh.out, "Timing is %s.\n", map[bool]string{true: "on", false: "off"}[sh.timing])
 	case `\stats`:
-		fmt.Fprintln(sh.out, sh.db.Stats())
+		_, _ = fmt.Fprintln(sh.out, sh.db.Stats())
 	default:
-		fmt.Fprintf(sh.out, "invalid command %s; try \\?\n", fields[0])
+		_, _ = fmt.Fprintf(sh.out, "invalid command %s; try \\?\n", fields[0])
 	}
 	return true
 }
@@ -242,7 +242,7 @@ EXPLAIN, CHECKPOINT, SHOW TABLES.
 func (sh *shell) run(text string) bool {
 	stmts, err := sql.ParseAll(text)
 	if err != nil {
-		fmt.Fprintln(sh.out, "ERROR:", err)
+		_, _ = fmt.Fprintln(sh.out, "ERROR:", err)
 		sh.failed = true
 		return false
 	}
@@ -250,16 +250,16 @@ func (sh *shell) run(text string) bool {
 		start := time.Now()
 		res, err := sh.s.ExecStmt(st)
 		if err != nil {
-			fmt.Fprintln(sh.out, "ERROR:", err)
+			_, _ = fmt.Fprintln(sh.out, "ERROR:", err)
 			if errors.Is(err, engine.ErrDeadlockAborted) {
-				fmt.Fprintln(sh.out, "(transaction rolled back)")
+				_, _ = fmt.Fprintln(sh.out, "(transaction rolled back)")
 			}
 			sh.failed = true
 			return false
 		}
 		printResult(sh.out, res)
 		if sh.timing {
-			fmt.Fprintf(sh.out, "Time: %.3f ms\n", float64(time.Since(start).Microseconds())/1000)
+			_, _ = fmt.Fprintf(sh.out, "Time: %.3f ms\n", float64(time.Since(start).Microseconds())/1000)
 		}
 	}
 	return true
@@ -268,7 +268,7 @@ func (sh *shell) run(text string) bool {
 // printResult renders a result in psql's aligned format.
 func printResult(w io.Writer, r *engine.Result) {
 	if r.Columns == nil {
-		fmt.Fprintln(w, r.Tag)
+		_, _ = fmt.Fprintln(w, r.Tag)
 		return
 	}
 	widths := make([]int, len(r.Columns))
@@ -303,15 +303,15 @@ func printResult(w io.Writer, r *engine.Result) {
 		hdr = append(hdr, " "+pad(c, widths[i], false)+" ")
 		sep = append(sep, strings.Repeat("-", widths[i]+2))
 	}
-	fmt.Fprintln(w, strings.TrimRight(strings.Join(hdr, "|"), " "))
-	fmt.Fprintln(w, strings.Join(sep, "+"))
+	_, _ = fmt.Fprintln(w, strings.TrimRight(strings.Join(hdr, "|"), " "))
+	_, _ = fmt.Fprintln(w, strings.Join(sep, "+"))
 	for _, row := range cells {
 		var parts []string
 		for j, s := range row {
 			parts = append(parts, " "+pad(s, widths[j], numeric[j])+" ")
 		}
-		fmt.Fprintln(w, strings.TrimRight(strings.Join(parts, "|"), " "))
+		_, _ = fmt.Fprintln(w, strings.TrimRight(strings.Join(parts, "|"), " "))
 	}
 	n := len(r.Rows)
-	fmt.Fprintf(w, "(%d row%s)\n", n, map[bool]string{true: "", false: "s"}[n == 1])
+	_, _ = fmt.Fprintf(w, "(%d row%s)\n", n, map[bool]string{true: "", false: "s"}[n == 1])
 }

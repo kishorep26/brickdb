@@ -1,0 +1,6 @@
+.git
+bin/
+web/brickdb.wasm
+web/wasm_exec.js
+*.db
+*.wal

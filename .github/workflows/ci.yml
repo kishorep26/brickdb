@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Vet
+        run: go vet ./... && GOOS=js GOARCH=wasm go vet ./...
+      - name: Build (native and WebAssembly)
+        run: go build ./... && GOOS=js GOARCH=wasm go build -o /dev/null ./cmd/brickdb-wasm
+      - name: Test with the race detector (includes the crash-recovery harness)
+        run: go test -race -count=1 ./...
+      - name: Short fuzz runs
+        run: |
+          go test -run '^$' -fuzz FuzzBTree -fuzztime 20s ./btree
+          go test -run '^$' -fuzz FuzzParser -fuzztime 20s ./sql
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+      - uses: golangci/golangci-lint-action@v9.3.0
+        with:
+          version: v2.15.0
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...

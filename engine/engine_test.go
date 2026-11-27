@@ -242,7 +242,7 @@ func TestPersistenceAndCheckpoint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	s = db.NewSession()
 	if got := render(mustExec(t, s, "select count(*), sum(k) from kv")); got != "1000|1000000" {
 		t.Fatalf("after reopen: %s", got)
@@ -266,7 +266,7 @@ func TestOSFileSystem(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	if got := render(mustExec(t, db.NewSession(), "select sum(x) from a")); got != "3" {
 		t.Fatal(got)
 	}
