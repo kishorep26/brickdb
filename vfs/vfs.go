@@ -147,6 +147,9 @@ func (f *memFile) ReadAt(p []byte, off int64) (int, error) {
 	if f.closed {
 		return 0, errClosed
 	}
+	if len(p) == 0 {
+		return 0, nil
+	}
 	f.d.mu.RLock()
 	defer f.d.mu.RUnlock()
 	if off >= int64(len(f.d.data)) {

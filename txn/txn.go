@@ -163,7 +163,9 @@ func (t *Txn) undo(rec *wal.Record) error {
 	return nil
 }
 
-// Commit makes the transaction durable (if SyncCommit) and ends it.
+// Commit makes the transaction durable (if SyncCommit) and ends it. Locks
+// are not released here: the caller releases them (after an optional
+// checkpoint) with Manager.Locks.Release, which keeps locking strict.
 func (t *Txn) Commit() error {
 	if t.done {
 		return ErrTxnDone
@@ -202,7 +204,6 @@ func (t *Txn) finish() {
 	t.mgr.mu.Lock()
 	delete(t.mgr.active, t.id)
 	t.mgr.mu.Unlock()
-	t.mgr.Locks.Release(t.id)
 }
 
 // ErrActiveWriters is returned by Checkpoint while a transaction has

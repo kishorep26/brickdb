@@ -72,8 +72,10 @@ func Open(fs vfs.FS, name string) (*Log, error) {
 	l.nextTx = binary.LittleEndian.Uint64(hdr[16:])
 	// Find the end of the valid prefix of records.
 	data := make([]byte, size-logHeaderSize)
-	if _, err := f.ReadAt(data, logHeaderSize); err != nil {
-		return nil, err
+	if len(data) > 0 {
+		if _, err := f.ReadAt(data, logHeaderSize); err != nil {
+			return nil, err
+		}
 	}
 	off := 0
 	for off < len(data) {
