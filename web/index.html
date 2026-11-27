@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BrickDB Playground</title>
+<style>
+  :root { --bg:#fafaf9; --fg:#1c1917; --muted:#78716c; --line:#e7e5e4; --accent:#b45309; --panel:#ffffff; --err:#b91c1c; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#1c1917; --fg:#f5f5f4; --muted:#a8a29e; --line:#44403c; --accent:#f59e0b; --panel:#292524; --err:#f87171; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:15px/1.5 system-ui, sans-serif; }
+  main { max-width: 960px; margin: 0 auto; padding: 24px 16px 64px; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  p.lead { color: var(--muted); margin: 0 0 16px; }
+  textarea { width:100%; min-height:140px; padding:12px; font:14px/1.45 ui-monospace, Menlo, monospace;
+             background:var(--panel); color:var(--fg); border:1px solid var(--line); border-radius:8px; resize:vertical; }
+  .bar { display:flex; gap:8px; align-items:center; margin:8px 0 16px; flex-wrap:wrap; }
+  button { background:var(--accent); color:#fff; border:0; border-radius:6px; padding:8px 14px; font-weight:600; cursor:pointer; }
+  button.secondary { background:transparent; color:var(--fg); border:1px solid var(--line); }
+  #status { color:var(--muted); font-size:13px; }
+  .out { margin-bottom:16px; }
+  .tag { color:var(--muted); font:12px ui-monospace, Menlo, monospace; }
+  .err { color:var(--err); font:13px ui-monospace, Menlo, monospace; white-space:pre-wrap; }
+  .scroll { overflow-x:auto; }
+  table { border-collapse:collapse; font:13px ui-monospace, Menlo, monospace; }
+  th, td { border:1px solid var(--line); padding:4px 10px; text-align:left; white-space:pre; }
+  th { background:var(--panel); }
+  td.null { color:var(--muted); font-style:italic; }
+</style>
+</head>
+<body>
+<main>
+  <h1>BrickDB Playground</h1>
+  <p class="lead">The BrickDB engine (pages, buffer pool, B+trees, WAL, SQL planner and executor) compiled to WebAssembly and running in your browser against an in-memory file system. Ctrl/Cmd+Enter runs the query.</p>
+  <textarea id="sql" spellcheck="false">create table users (id int primary key, name text not null, age int);
+create index users_age on users (age);
+insert into users values (1, 'ada', 36), (2, 'linus', 28), (3, 'grace', 45);
+select name, age from users where age > 30 order by age desc;
+explain select name from users where age between 30 and 40;</textarea>
+  <div class="bar">
+    <button id="run" disabled>Run</button>
+    <button id="stats" class="secondary" disabled>Engine stats</button>
+    <span id="status">Loading engine…</span>
+  </div>
+  <div id="results"></div>
+</main>
+<script src="wasm_exec.js"></script>
+<script>
+const $ = (id) => document.getElementById(id);
+const esc = (s) => s.replace(/[&<>"]/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;"}[c]));
+function render(resp) {
+  let html = "";
+  for (const r of resp.results) {
+    html += '<div class="out">';
+    if (r.columns) {
+      html += '<div class="scroll"><table><tr>' + r.columns.map((c) => "<th>" + esc(c) + "</th>").join("") + "</tr>";
+      for (const row of r.rows || []) {
+        html += "<tr>" + row.map((v) => v === null ? '<td class="null">NULL</td>' : "<td>" + esc(v) + "</td>").join("") + "</tr>";
+      }
+      html += "</table></div>";
+    }
+    html += '<div class="tag">' + esc(r.tag) + "</div></div>";
+  }
+  if (resp.error) html += '<div class="err">ERROR: ' + esc(resp.error) + "</div>";
+  $("results").innerHTML = html;
+  $("status").textContent = resp.inTransaction ? "Inside a transaction (COMMIT or ROLLBACK to end it)" : "Ready";
+}
+function run() {
+  const t0 = performance.now();
+  const resp = JSON.parse(globalThis.brickdbExec($("sql").value));
+  render(resp);
+  $("status").textContent += " · " + (performance.now() - t0).toFixed(1) + " ms";
+}
+const go = new Go();
+WebAssembly.instantiateStreaming(fetch("brickdb.wasm"), go.importObject).then((r) => {
+  go.run(r.instance);
+  $("run").disabled = false;
+  $("stats").disabled = false;
+  $("status").textContent = "Ready";
+}).catch((e) => { $("status").textContent = "Failed to load engine: " + e; });
+$("run").onclick = run;
+$("stats").onclick = () => { $("results").innerHTML = '<div class="tag">' + esc(globalThis.brickdbStats()) + "</div>"; };
+$("sql").addEventListener("keydown", (e) => { if ((e.metaKey || e.ctrlKey) && e.key === "Enter") run(); });
+</script>
+</body>
+</html>
