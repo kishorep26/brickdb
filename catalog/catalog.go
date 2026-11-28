@@ -17,7 +17,7 @@ import (
 
 // Fixed page ids.
 const (
-	MetaPage    storage.PageID = 0
+	MetaPage                   = storage.MetaPage
 	CatalogPage storage.PageID = 1
 )
 
@@ -68,11 +68,11 @@ type Catalog struct {
 	tables map[string]*Table
 }
 
-const metaMagic = "BRICKDB1"
-
-// Bootstrap formats a brand-new database: the meta page and an empty
-// catalog heap. It runs before the WAL exists and flushes pages directly.
-func Bootstrap(pool *buffer.Pool) error {
+// Bootstrap formats a brand-new database (the meta page and an empty
+// catalog heap) and flushes it. It runs before the WAL exists. The engine
+// bootstraps into a temporary file and renames it into place, so a crash
+// can never leave a half-initialized data file under the real name.
+func Bootstrap(pool *buffer.Pool, uuid [16]byte) error {
 	meta, err := pool.NewPage()
 	if err != nil {
 		return err
@@ -80,8 +80,7 @@ func Bootstrap(pool *buffer.Pool) error {
 	if meta.ID() != MetaPage {
 		return fmt.Errorf("catalog: bootstrap on non-empty file")
 	}
-	copy(meta.Data()[16:], metaMagic)
-	storage.SetPageType(meta.Data(), storage.TypeMeta)
+	storage.InitMeta(meta.Data(), uuid)
 	pool.Unpin(meta, true)
 	h, err := heap.Create(pool, buffer.Unlogged{})
 	if err != nil {
@@ -93,17 +92,18 @@ func Bootstrap(pool *buffer.Pool) error {
 	return pool.FlushAll()
 }
 
-// Validate checks the meta page of an existing database.
-func Validate(pool *buffer.Pool) error {
+// ReadMeta validates the meta page and returns the database UUID and the
+// LSN recorded by the last checkpoint.
+func ReadMeta(pool *buffer.Pool) (uuid [16]byte, checkpointLSN uint64, err error) {
 	f, err := pool.Fetch(MetaPage)
 	if err != nil {
-		return err
+		return uuid, 0, err
 	}
 	defer pool.Unpin(f, false)
-	if string(f.Data()[16:16+len(metaMagic)]) != metaMagic {
-		return fmt.Errorf("catalog: not a BrickDB data file")
+	if !storage.IsMeta(f.Data()) {
+		return uuid, 0, fmt.Errorf("catalog: not a BrickDB data file (or written by an incompatible version)")
 	}
-	return nil
+	return storage.MetaUUID(f.Data()), storage.MetaCheckpointLSN(f.Data()), nil
 }
 
 // Load reads the catalog from disk.

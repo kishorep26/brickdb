@@ -36,6 +36,37 @@ type Manager struct {
 	// CrashHook, if set, is called at named points so the crash-injection
 	// harness can kill the process mid-operation.
 	CrashHook func(point string)
+
+	fatal error // set when durability can no longer be guaranteed
+}
+
+// ErrFailed wraps the error that stopped the database. Once a write or
+// fsync of the WAL (or an fsync of the data file) fails, the database cannot
+// know what reached disk, and retrying fsync may falsely report success
+// (PostgreSQL's "fsyncgate"). Like PostgreSQL, BrickDB then refuses all
+// further work; restarting runs crash recovery from what is durable.
+var ErrFailed = errors.New("database stopped after an I/O failure; restart to run recovery")
+
+func (m *Manager) setFatal(err error) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.fatal == nil {
+		m.fatal = fmt.Errorf("%w: %w", ErrFailed, err)
+	}
+	return m.fatal
+}
+
+// Err returns a non-nil error if the database has stopped (see ErrFailed).
+func (m *Manager) Err() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.fatal != nil {
+		return m.fatal
+	}
+	if err := m.log.Err(); err != nil {
+		m.fatal = fmt.Errorf("%w: %w", ErrFailed, err)
+	}
+	return m.fatal
 }
 
 // NewManager returns a manager over the given log and buffer pool.
@@ -89,6 +120,9 @@ func (t *Txn) Modify(f *buffer.Frame, fn func(page []byte) error) error {
 	if t.done {
 		return ErrTxnDone
 	}
+	if err := t.mgr.Err(); err != nil {
+		return err
+	}
 	page := f.Data()
 	copy(t.scratch[:], page)
 	if err := fn(page); err != nil {
@@ -119,30 +153,39 @@ func (t *Txn) Savepoint() uint64 { return t.lastLSN }
 // each undone update so the undo itself is redone after a crash and never
 // undone twice.
 func (t *Txn) RollbackTo(sp uint64) error {
+	_, err := t.rollbackTo(sp)
+	return err
+}
+
+// rollbackTo implements RollbackTo and returns the number of updates undone
+// (equal to the number of CLRs written).
+func (t *Txn) rollbackTo(sp uint64) (int, error) {
 	if t.done {
-		return ErrTxnDone
+		return 0, ErrTxnDone
 	}
+	undone := 0
 	lsn := t.lastLSN
 	for lsn > sp {
 		rec, err := t.mgr.log.Read(lsn)
 		if err != nil {
-			return err
+			return undone, err
 		}
 		switch rec.Type {
 		case wal.RecUpdate:
 			if err := t.undo(rec); err != nil {
-				return err
+				return undone, err
 			}
+			undone++
 			lsn = rec.PrevLSN
 		case wal.RecCLR:
 			lsn = rec.UndoNext
 		case wal.RecBegin:
 			lsn = 0
 		default:
-			return fmt.Errorf("txn %d: unexpected %v record at lsn %d during undo", t.id, rec.Type, lsn)
+			return undone, fmt.Errorf("txn %d: unexpected %v record at lsn %d during undo", t.id, rec.Type, lsn)
 		}
 	}
-	return nil
+	return undone, nil
 }
 
 func (t *Txn) undo(rec *wal.Record) error {
@@ -175,7 +218,10 @@ func (t *Txn) Commit() error {
 		t.mgr.crash("before-commit-flush")
 		if t.mgr.SyncCommit {
 			if err := t.mgr.log.FlushTo(lsn); err != nil {
-				return err
+				// The outcome is unknown (the COMMIT record may or may not be
+				// on disk). Stop the database rather than leave a zombie.
+				t.finish()
+				return t.mgr.setFatal(err)
 			}
 		}
 		t.mgr.crash("after-commit-flush")
@@ -211,9 +257,21 @@ func (t *Txn) finish() {
 var ErrActiveWriters = errors.New("txn: cannot checkpoint with active writing transactions")
 
 // Checkpoint takes a sharp checkpoint: it flushes all dirty pages and then
-// truncates the log. It requires that no transaction has uncommitted writes
-// (BrickDB runs it while holding the exclusive database lock).
+// truncates the log. It requires that no transaction has uncommitted writes,
+// because undoing them would need the log records being discarded (BrickDB
+// runs it while holding the exclusive database lock). For the same reason a
+// single long transaction can grow the log without bound.
+//
+// Order: flush the log; record the log's end LSN in the meta page; flush and
+// fsync every dirty page (meta included); then atomically replace the log
+// with an empty one starting at that LSN. A crash before the replace leaves
+// the old log, which redo replays harmlessly; after it, everything is in the
+// data file. The meta page's LSN lets Open recreate a lost log without
+// reusing LSNs already stamped on pages.
 func (m *Manager) Checkpoint() error {
+	if err := m.Err(); err != nil {
+		return err
+	}
 	m.mu.Lock()
 	for _, t := range m.active {
 		if t.lastLSN != 0 {
@@ -224,18 +282,24 @@ func (m *Manager) Checkpoint() error {
 	next := m.nextID
 	m.mu.Unlock()
 	if err := m.log.Flush(); err != nil {
+		return m.setFatal(err)
+	}
+	end := m.log.End()
+	m.crash("checkpoint-before-flush-pages")
+	meta, err := m.pool.Fetch(storage.MetaPage)
+	if err != nil {
 		return err
 	}
-	m.crash("checkpoint-before-flush-pages")
+	storage.SetMetaCheckpointLSN(meta.Data(), end)
+	m.pool.Unpin(meta, true)
 	if err := m.pool.FlushAll(); err != nil {
-		return err
+		return m.setFatal(err)
 	}
 	m.crash("checkpoint-after-flush-pages")
-	lsn := m.log.Append(&wal.Record{Type: wal.RecCheckpoint})
-	if err := m.log.FlushTo(lsn); err != nil {
-		return err
+	if err := m.log.Truncate(next); err != nil {
+		return m.setFatal(err)
 	}
-	return m.log.Truncate(next)
+	return nil
 }
 
 // LogSize returns the current size of the log in bytes.
@@ -246,7 +310,7 @@ type RecoveryStats struct {
 	Records int // log records scanned
 	Redone  int // page changes reapplied
 	Losers  int // uncommitted transactions rolled back
-	Undone  int // CLRs written while rolling back losers
+	Undone  int // updates undone (CLRs written) while rolling back losers
 }
 
 // Recover brings the database to a consistent state after a crash:
@@ -259,14 +323,11 @@ type RecoveryStats struct {
 // It finishes with a checkpoint so the log starts empty.
 func (m *Manager) Recover() (RecoveryStats, error) {
 	var st RecoveryStats
-	recs, err := m.log.ReadAll()
-	if err != nil {
-		return st, err
-	}
-	st.Records = len(recs)
 	lastLSN := map[uint64]uint64{}
 	maxTx := uint64(0)
-	for _, r := range recs {
+	// Analysis (streams the log; it is never held in memory whole).
+	err := m.log.Scan(func(r *wal.Record) error {
+		st.Records++
 		maxTx = max(maxTx, r.TxID)
 		switch r.Type {
 		case wal.RecCommit, wal.RecAbort:
@@ -274,18 +335,23 @@ func (m *Manager) Recover() (RecoveryStats, error) {
 		case wal.RecBegin, wal.RecUpdate, wal.RecCLR:
 			lastLSN[r.TxID] = r.LSN
 		}
+		return nil
+	})
+	if err != nil {
+		return st, err
 	}
 	m.mu.Lock()
 	m.nextID = max(m.nextID, maxTx+1)
 	m.mu.Unlock()
 
-	for _, r := range recs {
+	// Redo: repeat history.
+	err = m.log.Scan(func(r *wal.Record) error {
 		if r.Type != wal.RecUpdate && r.Type != wal.RecCLR {
-			continue
+			return nil
 		}
 		f, err := m.pool.FetchForRedo(r.Page)
 		if err != nil {
-			return st, err
+			return err
 		}
 		if storage.PageLSN(f.Data()) < r.LSN {
 			wal.ApplyAfter(f.Data(), r.Segs)
@@ -294,6 +360,10 @@ func (m *Manager) Recover() (RecoveryStats, error) {
 			st.Redone++
 		}
 		m.pool.Unpin(f, false)
+		return nil
+	})
+	if err != nil {
+		return st, err
 	}
 
 	type loser struct{ id, last uint64 }
@@ -307,13 +377,11 @@ func (m *Manager) Recover() (RecoveryStats, error) {
 	sort.Slice(losers, func(i, j int) bool { return losers[i].last > losers[j].last })
 	for _, l := range losers {
 		t := &Txn{mgr: m, id: l.id, lastLSN: l.last}
-		before := m.log.End()
-		if err := t.RollbackTo(0); err != nil {
+		n, err := t.rollbackTo(0)
+		if err != nil {
 			return st, err
 		}
-		if m.log.End() != before {
-			st.Undone++
-		}
+		st.Undone += n
 		m.log.Append(&wal.Record{Type: wal.RecAbort, TxID: l.id, PrevLSN: t.lastLSN})
 		st.Losers++
 	}

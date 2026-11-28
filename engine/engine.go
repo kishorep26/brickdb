@@ -4,6 +4,7 @@
 package engine
 
 import (
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"strings"
@@ -73,34 +74,23 @@ func Open(path string, opts *Options) (*DB, error) {
 		o.CheckpointBytes = 32 << 20
 	}
 	walPath := path + ".wal"
+	if err := bootstrapIfNeeded(o.FS, path, walPath); err != nil {
+		return nil, fmt.Errorf("bootstrap: %w", err)
+	}
 	f, err := o.FS.OpenFile(path)
 	if err != nil {
 		return nil, err
-	}
-	size, err := f.Size()
-	if err != nil {
-		return nil, err
-	}
-	isNew := size == 0
-	if isNew && o.FS.Exists(walPath) {
-		// A WAL without a data file belongs to some other database.
-		if err := o.FS.Remove(walPath); err != nil {
-			return nil, err
-		}
 	}
 	disk, err := storage.NewDiskManager(f)
 	if err != nil {
 		return nil, err
 	}
 	pool := buffer.New(disk, o.PoolFrames)
-	if isNew {
-		if err := catalog.Bootstrap(pool); err != nil {
-			return nil, fmt.Errorf("bootstrap: %w", err)
-		}
-	} else if err := catalog.Validate(pool); err != nil {
+	uuid, ckptLSN, err := catalog.ReadMeta(pool)
+	if err != nil {
 		return nil, err
 	}
-	log, err := wal.Open(o.FS, walPath)
+	log, err := wal.Open(o.FS, walPath, uuid, ckptLSN)
 	if err != nil {
 		return nil, err
 	}
@@ -125,6 +115,72 @@ func Open(path string, opts *Options) (*DB, error) {
 	}, nil
 }
 
+// bootstrapIfNeeded creates a new database atomically: it is formatted in a
+// temporary file which is renamed into place (the rename syncs the
+// directory), so a crash during creation never leaves a half-written data
+// file under the real name.
+func bootstrapIfNeeded(fs vfs.FS, path, walPath string) error {
+	if fs.Exists(path) {
+		f, err := fs.OpenFile(path)
+		if err != nil {
+			return err
+		}
+		size, err := f.Size()
+		_ = f.Close()
+		if err != nil || size > 0 {
+			return err
+		}
+	}
+	tmp := path + ".init"
+	if fs.Exists(tmp) {
+		if err := fs.Remove(tmp); err != nil {
+			return err
+		}
+	}
+	f, err := fs.OpenFile(tmp)
+	if err != nil {
+		return err
+	}
+	disk, err := storage.NewDiskManager(f)
+	if err != nil {
+		return err
+	}
+	var uuid [16]byte
+	if _, err := rand.Read(uuid[:]); err != nil {
+		return err
+	}
+	if err := catalog.Bootstrap(buffer.New(disk, 8), uuid); err != nil {
+		return err
+	}
+	if err := disk.Close(); err != nil {
+		return err
+	}
+	if err := fs.Rename(tmp, path); err != nil {
+		return err
+	}
+	if fs.Exists(walPath) {
+		// A WAL left over from a previous database at this path cannot belong
+		// to the new one (its UUID would not match); remove it.
+		if err := fs.Remove(walPath); err != nil {
+			return err
+		}
+		return fs.SyncDir(walPath)
+	}
+	return nil
+}
+
+// Err reports whether the database has stopped after an I/O failure (see
+// txn.ErrFailed). A stopped database rejects every statement.
+func (db *DB) Err() error { return db.mgr.Err() }
+
+// Warnings returns diagnostics produced while opening the database.
+func (db *DB) Warnings() []string {
+	if w := db.log.Warning(); w != "" {
+		return []string{w}
+	}
+	return nil
+}
+
 // RecoveryStats reports what crash recovery did when the database opened.
 func (db *DB) RecoveryStats() txn.RecoveryStats { return db.recovery }
 
@@ -132,12 +188,18 @@ func (db *DB) RecoveryStats() txn.RecoveryStats { return db.recovery }
 func (db *DB) Stats() string {
 	st := db.pool.Stats()
 	r, w := db.disk.Stats()
-	return fmt.Sprintf("pages=%d pool_frames=%d hits=%d misses=%d evictions=%d page_reads=%d page_writes=%d wal_bytes=%d wal_fsyncs=%d",
-		db.disk.NumPages(), db.pool.Size(), st.Hits, st.Misses, st.Evictions, r, w, db.log.Size(), db.log.Syncs())
+	return fmt.Sprintf("pages=%d pool_frames=%d hits=%d misses=%d evictions=%d page_reads=%d page_writes=%d wal_bytes=%d wal_bytes_since_open=%d wal_fsyncs=%d",
+		db.disk.NumPages(), db.pool.Size(), st.Hits, st.Misses, st.Evictions, r, w, db.log.Size(), db.log.Appended(), db.log.Syncs())
 }
 
 // Close checkpoints and closes the database. Sessions must be closed first.
+// If the database has stopped after an I/O failure, Close skips the
+// checkpoint (nothing more may be written) and returns that failure.
 func (db *DB) Close() error {
+	if err := db.mgr.Err(); err != nil {
+		_ = db.disk.Close()
+		return err
+	}
 	err := db.mgr.Checkpoint()
 	if errors.Is(err, txn.ErrActiveWriters) {
 		err = nil // uncommitted work is rolled back by recovery on next open
@@ -232,6 +294,14 @@ func lockMode(st sql.Statement) txn.Mode {
 // fails, its partial effects are rolled back (via a savepoint) and an
 // explicit transaction stays open.
 func (s *Session) ExecStmt(st sql.Statement) (*Result, error) {
+	if err := s.db.mgr.Err(); err != nil {
+		if s.tx != nil {
+			t := s.tx
+			s.tx = nil
+			s.db.mgr.Locks.Release(t.ID())
+		}
+		return nil, err
+	}
 	switch st.(type) {
 	case *sql.Begin:
 		if s.tx != nil {

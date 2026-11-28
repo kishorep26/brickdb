@@ -51,6 +51,11 @@ type Stats struct {
 // Pool is a fixed-size page cache. It is safe for concurrent use; callers are
 // responsible for not modifying the same page concurrently (BrickDB's
 // transaction layer guarantees a single writer).
+//
+// A single mutex protects the pool and is held across disk reads and
+// write-backs on a miss or eviction. That keeps the code simple but means a
+// slow I/O stalls every other Fetch; a production pool would drop the lock
+// around I/O and use per-frame latches.
 type Pool struct {
 	mu     sync.Mutex
 	disk   *storage.DiskManager
@@ -191,7 +196,7 @@ func (p *Pool) flushFrame(f *Frame) error {
 	if !f.dirty.Load() {
 		return nil
 	}
-	if p.log != nil {
+	if p.log != nil && enforceWALRule {
 		if err := p.log.FlushTo(storage.PageLSN(f.data)); err != nil {
 			return err
 		}

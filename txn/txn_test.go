@@ -27,7 +27,7 @@ type env struct {
 
 func open(t *testing.T, fs *vfs.Mem, frames int) *env {
 	t.Helper()
-	l, err := wal.Open(fs, "wal")
+	l, err := wal.Open(fs, "wal", [16]byte{7}, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
