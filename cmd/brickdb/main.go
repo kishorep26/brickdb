@@ -43,6 +43,9 @@ func openDB(path string, pool int, nosync bool) (*engine.DB, error) {
 		fmt.Fprintf(os.Stderr, "recovery: replayed %d log records (%d page changes redone, %d transaction(s) rolled back)\n",
 			st.Records, st.Redone, st.Losers)
 	}
+	for _, w := range db.Warnings() {
+		fmt.Fprintln(os.Stderr, "WARNING:", w)
+	}
 	return db, nil
 }
 
@@ -50,7 +53,19 @@ func serve(args []string) int {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	addr := fs.String("addr", "127.0.0.1:5433", "listen address")
 	pool := fs.Int("pool", 1024, "buffer pool size in 4 KiB pages")
+	maxConns := fs.Int("max-conns", 64, "maximum concurrent connections")
+	idle := fs.Duration("idle-timeout", 10*time.Minute, "close connections idle this long (0 = never)")
+	insecure := fs.Bool("insecure", false, "allow listening on a non-loopback address without a password")
 	_ = fs.Parse(args)
+	password := os.Getenv("BRICKDB_PASSWORD") // an env var keeps it out of `ps` output
+	if host := hostOf(*addr); !isLoopback(host) && password == "" && !*insecure {
+		fmt.Fprintf(os.Stderr, "brickdb: refusing to listen on %s without a password: set BRICKDB_PASSWORD "+
+			"(or pass -insecure). Authentication is cleartext and there is no TLS; use trusted networks only.\n", *addr)
+		return 2
+	}
+	if *idle == 0 {
+		*idle = -1
+	}
 	path := ":memory:"
 	if fs.NArg() > 0 {
 		path = fs.Arg(0)
@@ -66,7 +81,7 @@ func serve(args []string) int {
 		_ = db.Close()
 		return 1
 	}
-	srv := server.New(db)
+	srv := server.NewWithConfig(db, server.Config{Password: password, MaxConns: *maxConns, IdleTimeout: *idle})
 	srv.Logger = log.New(os.Stderr, "brickdb: ", log.LstdFlags)
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
@@ -88,6 +103,14 @@ func serve(args []string) int {
 }
 
 func hostOf(a string) string { h, _, _ := net.SplitHostPort(a); return h }
+
+func isLoopback(host string) bool {
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
 func portOf(a string) string { _, p, _ := net.SplitHostPort(a); return p }
 
 func repl(args []string) int {

@@ -499,7 +499,7 @@ func (p *Planner) planOutput(s *sql.Select, cur Operator, cols []Column) (Operat
 			if cr, ok := g.(*sql.ColumnRef); ok {
 				name = cr.Column
 			}
-			post.cols = append(post.cols, Column{Name: name})
+			post.cols = append(post.cols, Column{Name: name, Type: staticType(g, base)})
 		}
 		for _, fc := range aggCalls {
 			key := fc.String()
@@ -526,7 +526,7 @@ func (p *Planner) planOutput(s *sql.Select, cur Operator, cols []Column) (Operat
 			}
 			post.aggs[key] = len(agg.groups) + len(agg.aggs)
 			agg.aggs = append(agg.aggs, spec)
-			post.cols = append(post.cols, Column{Name: key})
+			post.cols = append(post.cols, Column{Name: key, Type: aggType(fc, base)})
 		}
 		agg.cols = post.cols
 		cur = agg
@@ -555,7 +555,7 @@ func (p *Planner) planOutput(s *sql.Select, cur Operator, cols []Column) (Operat
 					continue
 				}
 				proj.exprs = append(proj.exprs, slot(i))
-				proj.cols = append(proj.cols, Column{Name: c.Name})
+				proj.cols = append(proj.cols, Column{Name: c.Name, Type: c.Type})
 				proj.texts = append(proj.texts, (&sql.ColumnRef{Table: c.Table, Column: c.Name}).String())
 				itemTexts = append(itemTexts, "")
 				n++
@@ -573,7 +573,7 @@ func (p *Planner) planOutput(s *sql.Select, cur Operator, cols []Column) (Operat
 			return nil, err
 		}
 		proj.exprs = append(proj.exprs, f)
-		proj.cols = append(proj.cols, Column{Name: outputName(it)})
+		proj.cols = append(proj.cols, Column{Name: outputName(it), Type: staticType(it.Expr, projScope)})
 		proj.texts = append(proj.texts, it.Expr.String())
 		itemTexts = append(itemTexts, it.Expr.String())
 	}

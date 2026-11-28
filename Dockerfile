@@ -1,4 +1,12 @@
 # syntax=docker/dockerfile:1
+#
+# docker build -t brickdb .
+# docker run -e BRICKDB_PASSWORD=change-me -p 127.0.0.1:5433:5433 -v brickdb-data:/data brickdb
+#
+# The server listens on 0.0.0.0 inside the container (required for port
+# publishing), so it refuses to start without BRICKDB_PASSWORD. Auth is
+# cleartext and there is no TLS: publish the port on 127.0.0.1 (as above) or
+# a trusted network only.
 FROM golang:1.27.4-alpine3.24 AS build
 WORKDIR /src
 COPY go.mod ./
@@ -12,4 +20,4 @@ USER brick
 VOLUME /data
 EXPOSE 5433
 ENTRYPOINT ["brickdb"]
-CMD ["serve", "-addr", "0.0.0.0:5433", "/data/brickdb.db"]
+CMD ["serve", "-addr", "0.0.0.0:5433", "-max-conns", "32", "/data/brickdb.db"]

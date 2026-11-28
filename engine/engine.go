@@ -212,16 +212,34 @@ func (db *DB) Close() error {
 // Result is the outcome of one statement.
 type Result struct {
 	Columns []string
-	Rows    [][]types.Value
+	// Types holds each column's static type when known (types.Null if not).
+	Types []types.Type
+	Rows  [][]types.Value // nil when the rows were streamed to a RowSink
 	// Tag is the PostgreSQL-style command tag, e.g. "INSERT 0 3".
 	Tag string
+}
+
+// RowSink receives a query's rows as they are produced (see ExecStream).
+type RowSink interface {
+	Columns(names []string, types []types.Type) error
+	Row(row []types.Value) error
 }
 
 // Session executes statements; it holds at most one open transaction. A
 // session must not be used concurrently, but many sessions may run at once.
 type Session struct {
-	db *DB
-	tx *txn.Txn
+	db   *DB
+	tx   *txn.Txn
+	sink RowSink
+}
+
+// ExecStream executes one statement; if it is a SELECT, its rows are passed
+// to sink one at a time instead of being collected in the Result. (Sort,
+// hash aggregation and hash-join build sides still materialize internally.)
+func (s *Session) ExecStream(st sql.Statement, sink RowSink) (*Result, error) {
+	s.sink = sink
+	defer func() { s.sink = nil }()
+	return s.ExecStmt(st)
 }
 
 // NewSession creates a session.
@@ -373,14 +391,41 @@ func (s *Session) run(st sql.Statement, t *txn.Txn) (*Result, error) {
 		if err != nil {
 			return nil, err
 		}
-		rows, err := exec.Run(op)
-		if err != nil {
-			return nil, err
-		}
-		res := &Result{Rows: rows, Tag: fmt.Sprintf("SELECT %d", len(rows))}
+		res := &Result{}
 		for _, c := range op.Columns() {
 			res.Columns = append(res.Columns, c.Name)
+			res.Types = append(res.Types, c.Type)
 		}
+		if s.sink == nil {
+			rows, err := exec.Run(op)
+			if err != nil {
+				return nil, err
+			}
+			res.Rows, res.Tag = rows, fmt.Sprintf("SELECT %d", len(rows))
+			return res, nil
+		}
+		if err := s.sink.Columns(res.Columns, res.Types); err != nil {
+			return nil, err
+		}
+		if err := op.Open(); err != nil {
+			return nil, err
+		}
+		defer op.Close()
+		n := 0
+		for {
+			row, ok, err := op.Next()
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				break
+			}
+			if err := s.sink.Row(row); err != nil {
+				return nil, err
+			}
+			n++
+		}
+		res.Tag = fmt.Sprintf("SELECT %d", n)
 		return res, nil
 	case *sql.Explain:
 		lines, err := s.explain(st.Stmt)

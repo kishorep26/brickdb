@@ -223,7 +223,41 @@ func compile(e sql.Expr, s *scope) (evalFn, error) {
 // staticType infers the type of e when it is evident at plan time; Null
 // means unknown (the check is then left to run time).
 func staticType(e sql.Expr, s *scope) types.Type {
+	if s.agg {
+		if i, ok := s.groups[e.String()]; ok {
+			return s.cols[i].Type
+		}
+		if f, ok := e.(*sql.FuncCall); ok && aggregateFuncs[f.Name] {
+			if i, ok := s.aggs[f.String()]; ok {
+				return s.cols[i].Type
+			}
+		}
+	}
 	switch e := e.(type) {
+	case *sql.FuncCall:
+		switch e.Name {
+		case "LOWER", "UPPER":
+			return types.Text
+		case "LENGTH":
+			return types.Int
+		case "ABS":
+			if len(e.Args) == 1 {
+				return staticType(e.Args[0], s)
+			}
+		case "COALESCE":
+			for _, a := range e.Args {
+				if t := staticType(a, s); t != types.Null {
+					return t
+				}
+			}
+		}
+	case *sql.Unary:
+		if e.Op == "NOT" {
+			return types.Bool
+		}
+		return staticType(e.X, s)
+	case *sql.IsNull, *sql.InList, *sql.Between, *sql.Like:
+		return types.Bool
 	case *sql.Literal:
 		return e.Value.T
 	case *sql.ColumnRef:
@@ -248,6 +282,20 @@ func staticType(e sql.Expr, s *scope) types.Type {
 		case "=", "<>", "<", "<=", ">", ">=", "AND", "OR":
 			return types.Bool
 		}
+	}
+	return types.Null
+}
+
+// aggType is the result type of an aggregate call.
+func aggType(f *sql.FuncCall, base *scope) types.Type {
+	switch f.Name {
+	case "COUNT":
+		return types.Int
+	case "AVG":
+		return types.Float
+	}
+	if len(f.Args) == 1 {
+		return staticType(f.Args[0], base)
 	}
 	return types.Null
 }

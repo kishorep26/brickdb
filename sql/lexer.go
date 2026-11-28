@@ -57,6 +57,9 @@ type SyntaxError struct {
 	Msg string
 }
 
+// SQLState returns the PostgreSQL code for syntax errors.
+func (e *SyntaxError) SQLState() string { return "42601" }
+
 func (e *SyntaxError) Error() string {
 	return fmt.Sprintf("syntax error at position %d: %s", e.Pos, e.Msg)
 }
