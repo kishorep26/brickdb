@@ -309,3 +309,80 @@ func BenchmarkRangeScan100(b *testing.B) {
 		}
 	}
 }
+
+// TestIteratorSurvivesConcurrentModification modifies the tree between Next
+// calls -- deleting keys ahead of the cursor (forcing merges and freed
+// leaves) and inserting keys that split leaves -- and checks the iterator
+// still returns strictly increasing keys that really were inserted (entries
+// are copied one leaf at a time, so a key deleted after its leaf was copied
+// may still be returned), and never skips a key that was live for the whole
+// scan.
+func TestIteratorSurvivesConcurrentModification(t *testing.T) {
+	tr, _ := newTree(t, 32)
+	val := bytes.Repeat([]byte("v"), 60)
+	live := map[int]bool{}
+	ever := map[int]bool{}
+	deletedEver := map[int]bool{}
+	for i := 0; i < 6000; i += 2 {
+		ever[i] = true
+		if err := tr.Insert(m, ikey(i), val); err != nil {
+			t.Fatal(err)
+		}
+		live[i] = true
+	}
+	it, err := tr.Seek(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rng := rand.New(rand.NewSource(5))
+	prev := -1
+	seen := map[int]bool{}
+	for {
+		k, _, ok, err := it.Next()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !ok {
+			break
+		}
+		cur := int(binary.BigEndian.Uint64(k))
+		if cur <= prev {
+			t.Fatalf("keys not increasing: %d after %d", cur, prev)
+		}
+		if !ever[cur] {
+			t.Fatalf("iterator returned a key that was never inserted: %d", cur)
+		}
+		seen[cur] = true
+		prev = cur
+		for j := 0; j < 3; j++ { // delete ahead of the cursor
+			d := cur + 2 + 2*rng.Intn(200)
+			if live[d] {
+				if _, err := tr.Delete(m, ikey(d)); err != nil {
+					t.Fatal(err)
+				}
+				delete(live, d)
+				deletedEver[d] = true
+			}
+		}
+		if rng.Intn(3) == 0 { // insert odd keys ahead of the cursor (splits)
+			a := cur + 1 + 2*rng.Intn(300)
+			if !live[a] {
+				if err := tr.Insert(m, ikey(a), val); err != nil {
+					t.Fatal(err)
+				}
+				live[a] = true
+				ever[a] = true
+			}
+		}
+	}
+	for k := range live {
+		// Keys present from the start and never deleted must be returned;
+		// keys inserted during the scan may or may not be (per-leaf snapshot).
+		if k < 6000 && k%2 == 0 && !deletedEver[k] && !seen[k] {
+			t.Fatalf("iterator skipped live key %d", k)
+		}
+	}
+	if _, err := tr.Check(); err != nil {
+		t.Fatal(err)
+	}
+}

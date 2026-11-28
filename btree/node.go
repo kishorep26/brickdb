@@ -16,7 +16,8 @@ import (
 //	[9:12]  unused
 //	[12:16] leaf: next leaf page id; internal: leftmost child page id
 //	[16:18] number of keys
-//	[18:20] unused
+//	[18:20] cell-area start: cells occupy [start, PageSize); free space lies
+//	        between the slot array and start (deleted cells leave garbage)
 //	[20:]   slot array: one u16 cell offset per key, in key order
 //
 // Cells are packed at the end of the page:
@@ -24,9 +25,10 @@ import (
 //	leaf cell:     klen u16 | vlen u16 | key | value
 //	internal cell: klen u16 | child u32 | key   (child holds keys >= key)
 const (
-	offLink    = 12
-	offNumKeys = 16
-	headerSize = 20
+	offLink      = 12
+	offNumKeys   = 16
+	offCellStart = 18
+	headerSize   = 20
 
 	// MaxKeySize and MaxValueSize bound entries so that a page always holds
 	// at least 7 of them, which keeps split/merge arithmetic simple.
@@ -152,7 +154,9 @@ func (n *node) encode(p []byte) {
 	if !n.fits() {
 		panic(fmt.Sprintf("btree: encoding node of %d bytes", n.size()))
 	}
-	clear(p[storage.CommonHeaderSize:])
+	// Only the header is cleared: bytes outside the slot array and cells are
+	// garbage either way, and leaving them alone keeps WAL diffs smaller.
+	clear(p[storage.CommonHeaderSize:headerSize])
 	if n.leaf {
 		storage.SetPageType(p, storage.TypeBTreeLeaf)
 		binary.LittleEndian.PutUint32(p[offLink:], uint32(n.next))
@@ -180,6 +184,7 @@ func (n *node) encode(p []byte) {
 		}
 		binary.LittleEndian.PutUint16(p[headerSize+2*i:], uint16(end))
 	}
+	binary.LittleEndian.PutUint16(p[offCellStart:], uint16(end))
 }
 
 // splitPoint returns the index at which to split entries so the byte sizes of

@@ -149,17 +149,49 @@ func (t *Tree) Insert(m buffer.Mutator, key, val []byte) error {
 	if err != nil {
 		return err
 	}
+	return t.insertLeaf(m, path, key, val, false)
+}
+
+// insertLeaf inserts (or, if replace, overwrites) key in the leaf at the end
+// of path: in place when possible, otherwise via decode/split/encode.
+func (t *Tree) insertLeaf(m buffer.Mutator, path []pathEntry, key, val []byte, replace bool) error {
 	leafID := path[len(path)-1].page
+	f, err := t.pool.Fetch(leafID)
+	if err != nil {
+		return err
+	}
+	i, found := searchLeaf(f.Data(), key)
+	if found && !replace {
+		t.pool.Unpin(f, false)
+		return ErrDuplicateKey
+	}
+	err = m.Modify(f, func(p []byte) error {
+		if found {
+			if leafSetValue(p, i, val) {
+				return nil
+			}
+			if cellStart(p)-(headerSize+2*numKeys(p)) < 4+len(key)+len(val) {
+				return errNoRoom // check before removing so nothing is half-done
+			}
+			leafRemoveAt(p, i)
+		}
+		return leafInsertAt(p, i, key, val)
+	})
+	t.pool.Unpin(f, false)
+	if !errors.Is(err, errNoRoom) {
+		return err
+	}
+	// Slow path: decode, insert, re-encode (compacting) and split if needed.
 	n, err := t.load(leafID)
 	if err != nil {
 		return err
 	}
-	i, found := n.searchKeys(key)
 	if found {
-		return ErrDuplicateKey
+		n.vals[i] = append([]byte{}, val...)
+	} else {
+		n.keys = insertAt(n.keys, i, append([]byte(nil), key...))
+		n.vals = insertAt(n.vals, i, append([]byte{}, val...))
 	}
-	n.keys = insertAt(n.keys, i, append([]byte(nil), key...))
-	n.vals = insertAt(n.vals, i, append([]byte{}, val...))
 	return t.writeMaybeSplit(m, path, len(path)-1, n)
 }
 
@@ -175,18 +207,7 @@ func (t *Tree) Put(m buffer.Mutator, key, val []byte) error {
 	if err != nil {
 		return err
 	}
-	n, err := t.load(path[len(path)-1].page)
-	if err != nil {
-		return err
-	}
-	i, found := n.searchKeys(key)
-	if found {
-		n.vals[i] = append([]byte{}, val...)
-	} else {
-		n.keys = insertAt(n.keys, i, append([]byte(nil), key...))
-		n.vals = insertAt(n.vals, i, append([]byte{}, val...))
-	}
-	return t.writeMaybeSplit(m, path, len(path)-1, n)
+	return t.insertLeaf(m, path, key, val, true)
 }
 
 func (n *node) searchKeys(key []byte) (int, bool) {
@@ -258,20 +279,42 @@ func (t *Tree) Delete(m buffer.Mutator, key []byte) (bool, error) {
 		return false, err
 	}
 	level := len(path) - 1
-	n, err := t.load(path[level].page)
+	f, err := t.pool.Fetch(path[level].page)
 	if err != nil {
 		return false, err
 	}
-	i, found := n.searchKeys(key)
+	i, found := searchLeaf(f.Data(), key)
 	if !found {
+		t.pool.Unpin(f, false)
 		return false, nil
 	}
-	n.keys = removeAt(n.keys, i)
-	n.vals = removeAt(n.vals, i)
-	if err := t.store(m, path[level].page, n); err != nil {
+	err = m.Modify(f, func(p []byte) error { leafRemoveAt(p, i); return nil })
+	underfull := level > 0 && leafLiveSize(f.Data()) < minFill
+	t.pool.Unpin(f, false)
+	if err != nil || !underfull {
+		return true, err
+	}
+	n, err := t.load(path[level].page)
+	if err != nil {
 		return true, err
 	}
 	return true, t.rebalance(m, path, level, n)
+}
+
+// free marks a page that is no longer part of the tree. BrickDB does not
+// reuse freed pages, but marking them means a stale reference can never be
+// mistaken for a live node.
+func (t *Tree) free(m buffer.Mutator, id storage.PageID) error {
+	f, err := t.pool.Fetch(id)
+	if err != nil {
+		return err
+	}
+	defer t.pool.Unpin(f, false)
+	return m.Modify(f, func(p []byte) error {
+		clear(p[storage.CommonHeaderSize:headerSize])
+		storage.SetPageType(p, storage.TypeFree)
+		return nil
+	})
 }
 
 // rebalance fixes an underflowing node at path[level] by merging it with or
@@ -285,6 +328,9 @@ func (t *Tree) rebalance(m buffer.Mutator, path []pathEntry, level int, n *node)
 				return err
 			}
 			if err := t.store(m, t.root, child); err != nil {
+				return err
+			}
+			if err := t.free(m, n.children[0]); err != nil {
 				return err
 			}
 			n = child
@@ -340,6 +386,9 @@ func (t *Tree) rebalance(m buffer.Mutator, path []pathEntry, level int, n *node)
 		if err := t.store(m, leftID, merged); err != nil {
 			return err
 		}
+		if err := t.free(m, rightID); err != nil {
+			return err
+		}
 		parent.keys = removeAt(parent.keys, s)
 		parent.children = removeAt(parent.children, s+1)
 		if err := t.store(m, parentID, parent); err != nil {
@@ -365,61 +414,91 @@ func (t *Tree) rebalance(m buffer.Mutator, path []pathEntry, level int, n *node)
 }
 
 // Iterator walks leaf entries in key order. It copies one leaf at a time, so
-// no page stays pinned between calls.
+// no page stays pinned between calls; changes made to a leaf after it was
+// copied are not reflected until the iterator moves past it. When it runs out of copied entries it
+// re-descends from the root using the last key it returned instead of
+// following a remembered next-leaf pointer, so it stays correct even if the
+// tree was modified (leaves split, merged or freed) between calls.
 type Iterator struct {
-	t    *Tree
-	keys [][]byte
-	vals [][]byte
-	pos  int
-	next storage.PageID
+	t       *Tree
+	keys    [][]byte
+	vals    [][]byte
+	pos     int
+	from    []byte // inclusive start (before the first entry is returned)
+	lastKey []byte // last key returned
+	done    bool
 }
 
 // Seek returns an iterator positioned at the first key >= start (or the first
 // key overall if start is nil).
 func (t *Tree) Seek(start []byte) (*Iterator, error) {
-	path, err := t.descend(start)
-	if err != nil {
-		return nil, err
+	it := &Iterator{t: t, from: append([]byte(nil), start...)}
+	if start == nil {
+		it.from = nil
 	}
-	it := &Iterator{t: t}
-	if err := it.loadLeaf(path[len(path)-1].page, start); err != nil {
-		return nil, err
-	}
-	return it, nil
+	return it, it.fill()
 }
 
-func (it *Iterator) loadLeaf(id storage.PageID, from []byte) error {
-	f, err := it.t.pool.Fetch(id)
+// fill loads the entries after the current position from the first leaf
+// that has any.
+func (it *Iterator) fill() error {
+	lo, strict := it.from, false
+	if it.lastKey != nil {
+		lo, strict = it.lastKey, true
+	}
+	path, err := it.t.descend(lo)
 	if err != nil {
 		return err
 	}
-	defer it.t.pool.Unpin(f, false)
-	p := f.Data()
-	i := 0
-	if from != nil {
-		i, _ = searchLeaf(p, from)
-	}
+	id := path[len(path)-1].page
 	it.keys, it.vals, it.pos = it.keys[:0], it.vals[:0], 0
-	for n := numKeys(p); i < n; i++ {
-		k, v := leafCell(p, i)
-		it.keys = append(it.keys, append([]byte(nil), k...))
-		it.vals = append(it.vals, append([]byte{}, v...))
+	for {
+		f, err := it.t.pool.Fetch(id)
+		if err != nil {
+			return err
+		}
+		p := f.Data()
+		i := 0
+		if lo != nil {
+			var found bool
+			i, found = searchLeaf(p, lo)
+			if found && strict {
+				i++
+			}
+		}
+		for n := numKeys(p); i < n; i++ {
+			k, v := leafCell(p, i)
+			it.keys = append(it.keys, append([]byte(nil), k...))
+			it.vals = append(it.vals, append([]byte{}, v...))
+		}
+		next := link(p)
+		it.t.pool.Unpin(f, false)
+		if len(it.keys) > 0 {
+			return nil
+		}
+		if next == storage.InvalidPageID {
+			it.done = true
+			return nil
+		}
+		id = next
 	}
-	it.next = link(p)
-	return nil
 }
 
 // Next returns the next entry; ok is false when the scan is exhausted.
 func (it *Iterator) Next() (key, val []byte, ok bool, err error) {
-	for it.pos >= len(it.keys) {
-		if it.next == storage.InvalidPageID {
+	if it.pos >= len(it.keys) {
+		if it.done {
 			return nil, nil, false, nil
 		}
-		if err := it.loadLeaf(it.next, nil); err != nil {
+		if err := it.fill(); err != nil {
 			return nil, nil, false, err
+		}
+		if len(it.keys) == 0 {
+			return nil, nil, false, nil
 		}
 	}
 	i := it.pos
 	it.pos++
+	it.lastKey = it.keys[i]
 	return it.keys[i], it.vals[i], true, nil
 }
