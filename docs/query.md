@@ -59,6 +59,24 @@ Expressions compile once into closures. Comparisons, AND/OR/NOT, IN and LIKE
 follow SQL three-valued logic, and WHERE keeps only rows whose predicate is
 TRUE.
 
+Integer `+ - * /`, unary minus, `ABS` and `SUM` are overflow-checked and
+fail with SQLSTATE 22003 ("integer out of range") instead of wrapping.
+`-9223372036854775808` parses as an INTEGER literal. Comparisons between
+types that are statically incompatible (a FLOAT column against a TEXT
+column, say) are rejected while planning, with SQLSTATE 42804. Without
+that, a hash join on such keys could silently match nothing where `<`
+would raise an error. Hash-join keys also carry a type-class prefix, so
+values of different types can never collide.
+
+Errors carry SQLSTATE codes as typed values (`dberr.Error`), and the wire
+server classifies them with `errors.As`, not message text.
+
+Operators expose a static type per output column when known. For a SELECT,
+the engine can stream rows to a `RowSink` as `Next` produces them
+(`Session.ExecStream`, which the wire server uses), so a large result is not
+collected in memory. Sort, hash-join build sides and hash aggregation still
+materialize internally.
+
 `EXPLAIN` prints the operator tree:
 
 ```

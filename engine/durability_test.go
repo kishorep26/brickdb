@@ -152,13 +152,16 @@ func TestCommitFsyncFailureStopsDatabase(t *testing.T) {
 // and checks the table equals the last acknowledged committed state -- or
 // that plus the one commit that was in flight when power failed. Several
 // crash cycles run per seed. BRICKDB_POWERLOSS_SEEDS overrides the number
-// of seeds (default 40).
+// of seeds (default 40, or 10 under -race).
 //
 // The test is sensitive to write-ordering bugs: building with
 // -tags brickdb_nowalrule (data pages written without flushing the WAL
 // first) makes it fail within a few seeds; see docs/recovery.md.
 func TestPowerLossRandomized(t *testing.T) {
 	seeds := 40
+	if raceEnabled {
+		seeds = 10 // the race detector makes each seed ~10x slower
+	}
 	if v, err := strconv.Atoi(os.Getenv("BRICKDB_POWERLOSS_SEEDS")); err == nil {
 		seeds = v
 	}

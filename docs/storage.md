@@ -7,9 +7,14 @@ The data file is an array of 4 KiB pages addressed by `PageID` (uint32):
 
 | Page | Contents |
 |------|----------|
-| 0 | meta page: magic `BRICKDB1` |
+| 0 | meta page: magic `BRICKDB2`, database UUID, checkpoint LSN (see `recovery.md`) |
 | 1 | first page of the catalog heap file |
 | 2.. | heap pages and B+tree nodes, allocated on demand |
+
+A new database is formatted in `NAME.init` (meta page plus an empty catalog
+heap), fsynced, and renamed into place, so a crash during creation leaves
+either no database or a complete one, never a half-written file. Directory
+fsyncs (after creating the WAL, and inside `Rename`) report their errors.
 
 Every page starts with a 9-byte common header: the **page LSN** (LSN of the
 last log record applied to the page; drives idempotent redo) and a page type.
@@ -53,9 +58,12 @@ a new page's log record survived but the page itself did not. Recovery calls
   `log.FlushTo(pageLSN)`. A data page can therefore never reach disk ahead of
   the log records that describe it. This is the property that makes "steal"
   (evicting uncommitted pages) safe.
-- The pool is protected by one mutex. Page contents are not latched. That is
-  safe because the transaction layer admits one writer at a time, while
-  concurrent readers only read.
+- The pool is protected by one mutex, **held across disk reads and
+  write-backs** on a miss or eviction. That is simple, but one slow I/O
+  stalls every other `Fetch`. A production pool would release the lock
+  around I/O and latch individual frames. Page contents are not latched,
+  which is safe because the transaction layer admits one writer at a time
+  and concurrent readers only read.
 
 All page modifications go through `buffer.Mutator`. `buffer.Unlogged` is a
 no-op implementation for unit tests and bootstrap. `txn.Txn` is the logged one.
