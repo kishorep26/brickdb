@@ -1,5 +1,7 @@
 # BrickDB
 
+**Try it in your browser:** https://brickdb-nu.vercel.app — the engine compiled to WebAssembly (in-memory only).
+
 BrickDB is a small relational database engine written from scratch in Go,
 using only the standard library. It stores data in fixed-size pages
 behind a buffer pool, indexes them with an on-disk B+tree, makes writes
@@ -360,7 +362,9 @@ python3 -m http.server -d web   # then open http://localhost:8000
 
 `web/` is a self-contained static site (it includes a `vercel.json` that
 serves `.wasm` with the right MIME type), so it can be deployed as-is after
-`make wasm`. It has not been deployed.
+`make wasm`. It is deployed at https://brickdb-nu.vercel.app with
+`make wasm && cd web && vercel deploy --prod` (the `.wasm` is a build output
+and is not committed, so Git-triggered builds are disabled).
 
 A `Dockerfile` is included. It listens on `0.0.0.0` inside the container,
 so it refuses to start without `BRICKDB_PASSWORD`:
