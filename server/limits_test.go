@@ -29,7 +29,9 @@ func startServerCfg(t *testing.T, cfg Config) string {
 	go func() { done <- srv.Serve(ln) }()
 	t.Cleanup(func() {
 		_ = srv.Close()
-		<-done
+		if err := <-done; err != nil {
+			t.Errorf("serve: %v", err)
+		}
 		_ = db.Close()
 	})
 	return ln.Addr().String()

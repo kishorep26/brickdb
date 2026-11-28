@@ -14,7 +14,6 @@
 package btree
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 
@@ -208,19 +207,6 @@ func (t *Tree) Put(m buffer.Mutator, key, val []byte) error {
 		return err
 	}
 	return t.insertLeaf(m, path, key, val, true)
-}
-
-func (n *node) searchKeys(key []byte) (int, bool) {
-	lo, hi := 0, len(n.keys)
-	for lo < hi {
-		mid := (lo + hi) / 2
-		if bytes.Compare(n.keys[mid], key) < 0 {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
-	}
-	return lo, lo < len(n.keys) && bytes.Equal(n.keys[lo], key)
 }
 
 // writeMaybeSplit stores node n (which lives at path[level]) and splits it,

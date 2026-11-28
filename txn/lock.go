@@ -28,7 +28,14 @@ var (
 // every schedule serializable. A shared holder may upgrade to exclusive; if
 // two holders try to upgrade at once the second gets ErrDeadlock.
 //
-// Waiting writers block new readers so writers are not starved.
+// Waiting writers block new readers so writers are not starved. The
+// converse is not guaranteed: under a steady stream of writers a reader can
+// keep losing the race and wait until its timeout.
+//
+// Deadlock detection is deliberately minimal. With a single lockable object
+// the only possible cycle is two shared holders both upgrading, which a
+// single "upgrader" slot detects; there is no wait-for graph, and every
+// other wait is bounded by Timeout instead.
 type LockManager struct {
 	mu       sync.Mutex
 	readers  map[uint64]bool

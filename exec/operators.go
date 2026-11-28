@@ -591,7 +591,7 @@ func (j *IndexNestedLoopJoin) Next() (Row, bool, error) {
 			cv, err := types.Coerce(v, colType)
 			if err != nil {
 				if _, cmpErr := types.Compare(v, types.Value{T: colType}); cmpErr != nil &&
-					!(v.T == types.Float && colType == types.Int) {
+					(v.T != types.Float || colType != types.Int) {
 					return nil, false, cmpErr // e.g. TEXT = INTEGER: an error, like the other operators
 				}
 				continue // comparable but unrepresentable (2.5 vs INTEGER): no match
