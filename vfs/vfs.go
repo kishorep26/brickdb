@@ -180,10 +180,16 @@ func (f *memFile) WriteAt(p []byte, off int64) (int, error) {
 	f.d.mu.Lock()
 	defer f.d.mu.Unlock()
 	end := off + int64(len(p))
-	if end > int64(len(f.d.data)) {
-		nd := make([]byte, end)
-		copy(nd, f.d.data)
-		f.d.data = nd
+	if n := int64(len(f.d.data)); end > n {
+		if end > int64(cap(f.d.data)) {
+			// grow geometrically so appending pages is amortized O(1)
+			nd := make([]byte, end, max(end, 2*int64(cap(f.d.data))))
+			copy(nd, f.d.data)
+			f.d.data = nd
+		} else {
+			f.d.data = f.d.data[:end]
+			clear(f.d.data[n:end]) // bytes past a truncation must read as zeros
+		}
 	}
 	copy(f.d.data[off:], p)
 	return len(p), nil
