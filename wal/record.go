@@ -22,7 +22,6 @@ const (
 	RecCLR
 	RecCommit
 	RecAbort
-	RecCheckpoint
 )
 
 func (t RecType) String() string {
@@ -37,8 +36,6 @@ func (t RecType) String() string {
 		return "COMMIT"
 	case RecAbort:
 		return "ABORT"
-	case RecCheckpoint:
-		return "CHECKPOINT"
 	}
 	return fmt.Sprintf("RecType(%d)", uint8(t))
 }
@@ -125,7 +122,7 @@ func decodeRecord(b []byte, lsn uint64) (*Record, int, error) {
 		return nil
 	}
 	switch r.Type {
-	case RecBegin, RecCommit, RecAbort, RecCheckpoint:
+	case RecBegin, RecCommit, RecAbort:
 	case RecUpdate, RecCLR:
 		if err := need(4); err != nil {
 			return nil, 0, err

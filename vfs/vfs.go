@@ -27,9 +27,14 @@ type FS interface {
 	OpenFile(name string) (File, error)
 	// Exists reports whether name exists.
 	Exists(name string) bool
-	// Rename atomically replaces newName with oldName.
+	// Rename atomically replaces newName with oldName and makes the rename
+	// durable.
 	Rename(oldName, newName string) error
+	// Remove deletes a file.
 	Remove(name string) error
+	// SyncDir makes the creation, rename or removal of name durable by
+	// syncing its directory.
+	SyncDir(name string) error
 }
 
 // OS is the operating-system file system.
@@ -66,12 +71,16 @@ func (OS) Rename(oldName, newName string) error {
 	if err := os.Rename(oldName, newName); err != nil {
 		return err
 	}
-	d, err := os.Open(filepath.Dir(newName))
+	return OS{}.SyncDir(newName)
+}
+
+// SyncDir implements FS.
+func (OS) SyncDir(name string) error {
+	d, err := os.Open(filepath.Dir(name))
 	if err != nil {
 		return err
 	}
-	_ = d.Sync() // best effort: some platforms do not support syncing directories
-	return d.Close()
+	return errors.Join(d.Sync(), d.Close())
 }
 
 // Remove implements FS.
@@ -128,6 +137,9 @@ func (m *Mem) Rename(oldName, newName string) error {
 	m.files[newName] = d
 	return nil
 }
+
+// SyncDir implements FS (a no-op: Mem has no durability model; see PowerLoss).
+func (m *Mem) SyncDir(string) error { return nil }
 
 // Remove implements FS.
 func (m *Mem) Remove(name string) error {
