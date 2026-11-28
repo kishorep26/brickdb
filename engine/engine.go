@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kishorep26/brickdb/dberr"
+
 	"github.com/kishorep26/brickdb/btree"
 	"github.com/kishorep26/brickdb/buffer"
 	"github.com/kishorep26/brickdb/catalog"
@@ -305,23 +307,23 @@ func (s *Session) ExecStmt(st sql.Statement) (*Result, error) {
 	switch st.(type) {
 	case *sql.Begin:
 		if s.tx != nil {
-			return nil, errors.New("there is already a transaction in progress")
+			return nil, dberr.New(dberr.ActiveTransaction, "there is already a transaction in progress")
 		}
 		s.tx = s.db.mgr.Begin()
 		return &Result{Tag: "BEGIN"}, nil
 	case *sql.Commit:
 		if s.tx == nil {
-			return nil, errors.New("there is no transaction in progress")
+			return nil, dberr.New(dberr.NoActiveTransaction, "there is no transaction in progress")
 		}
 		return &Result{Tag: "COMMIT"}, s.endTx(true)
 	case *sql.Rollback:
 		if s.tx == nil {
-			return nil, errors.New("there is no transaction in progress")
+			return nil, dberr.New(dberr.NoActiveTransaction, "there is no transaction in progress")
 		}
 		return &Result{Tag: "ROLLBACK"}, s.endTx(false)
 	case *sql.Checkpoint:
 		if s.tx != nil {
-			return nil, errors.New("CHECKPOINT cannot run inside a transaction")
+			return nil, dberr.New(dberr.ActiveTransaction, "CHECKPOINT cannot run inside a transaction")
 		}
 	}
 
@@ -402,7 +404,7 @@ func (s *Session) run(st sql.Statement, t *txn.Txn) (*Result, error) {
 	case *sql.CreateIndex:
 		tb, ok := db.cat.Table(st.Table)
 		if !ok {
-			return nil, fmt.Errorf("table %q does not exist", st.Table)
+			return nil, dberr.New(dberr.UndefinedTable, "table %q does not exist", st.Table)
 		}
 		return &Result{Tag: "CREATE INDEX"}, s.createIndex(t, tb, st.Name, st.Column, st.Unique, false)
 	case *sql.DropTable:
@@ -422,7 +424,7 @@ func (s *Session) run(st sql.Statement, t *txn.Txn) (*Result, error) {
 	case *sql.Checkpoint:
 		return &Result{Tag: "CHECKPOINT"}, db.mgr.Checkpoint()
 	}
-	return nil, fmt.Errorf("unsupported statement: %s", st.String())
+	return nil, dberr.New(dberr.FeatureNotSupported, "unsupported statement: %s", st.String())
 }
 
 func (s *Session) explain(st sql.Statement) ([]string, error) {
@@ -445,7 +447,7 @@ func (s *Session) explain(st sql.Statement) ([]string, error) {
 		}
 		tb, ok := s.db.cat.Table(table)
 		if !ok {
-			return nil, fmt.Errorf("table %q does not exist", table)
+			return nil, dberr.New(dberr.UndefinedTable, "table %q does not exist", table)
 		}
 		op, err := s.db.planner.PlanAccess(tb, where)
 		if err != nil {
@@ -457,7 +459,7 @@ func (s *Session) explain(st sql.Statement) ([]string, error) {
 		}
 		return append([]string{verb + " " + table}, lines...), nil
 	}
-	return nil, errors.New("EXPLAIN supports SELECT, UPDATE and DELETE")
+	return nil, dberr.New(dberr.FeatureNotSupported, "EXPLAIN supports SELECT, UPDATE and DELETE")
 }
 
 func (s *Session) createTable(st *sql.CreateTable, t *txn.Txn) (*Result, error) {
@@ -466,13 +468,13 @@ func (s *Session) createTable(st *sql.CreateTable, t *txn.Txn) (*Result, error) 
 		if st.IfNotExists {
 			return res, nil
 		}
-		return nil, fmt.Errorf("table %q already exists", st.Name)
+		return nil, dberr.New(dberr.DuplicateObject, "table %q already exists", st.Name)
 	}
 	var cols []catalog.Column
 	seen := map[string]bool{}
 	for _, c := range st.Columns {
 		if seen[c.Name] {
-			return nil, fmt.Errorf("column %q specified more than once", c.Name)
+			return nil, dberr.New(dberr.DuplicateColumn, "column %q specified more than once", c.Name)
 		}
 		seen[c.Name] = true
 		cols = append(cols, catalog.Column{Name: c.Name, Type: c.Type, NotNull: c.NotNull})
@@ -498,7 +500,7 @@ func (s *Session) createTable(st *sql.CreateTable, t *txn.Txn) (*Result, error) 
 func (s *Session) createIndex(t *txn.Txn, tb *catalog.Table, name, column string, unique, primary bool) error {
 	col := tb.ColumnIndex(column)
 	if col < 0 {
-		return fmt.Errorf("column %q does not exist in table %q", column, tb.Name)
+		return dberr.New(dberr.UndefinedColumn, "column %q does not exist in table %q", column, tb.Name)
 	}
 	ix := &catalog.Index{Name: name, Column: column, Col: col, Unique: unique, Primary: primary}
 	tree, err := s.db.cat.AddIndex(t, tb, ix)
@@ -519,7 +521,7 @@ func (s *Session) createIndex(t *txn.Txn, tb *catalog.Table, name, column string
 			return err
 		}
 		if err := s.indexInsert(t, tb, ix, tree, row[col], rid); err != nil {
-			if strings.HasPrefix(err.Error(), "duplicate key") {
+			if dberr.Is(err, dberr.UniqueViolation) {
 				return fmt.Errorf("could not create unique index %q: %w", name, err)
 			}
 			return err
@@ -540,15 +542,20 @@ func (s *Session) indexInsert(t *txn.Txn, tb *catalog.Table, ix *catalog.Index, 
 			return err
 		}
 		if ok && len(k) == len(prefix)+6 && string(k[:len(prefix)]) == string(prefix) {
-			return fmt.Errorf("duplicate key value violates unique constraint %q: %s=%s", ix.Name, ix.Column, v.SQL())
+			return dberr.New(dberr.UniqueViolation, "duplicate key value violates unique constraint %q: %s=%s", ix.Name, ix.Column, v.SQL())
 		}
 	}
 	err := tree.Insert(t, exec.IndexKey(v, rid), nil)
 	if errors.Is(err, btree.ErrKeyTooLarge) {
-		return fmt.Errorf("value too large for index %q on %s.%s (max %d bytes)", ix.Name, tb.Name, ix.Column, btree.MaxKeySize-7)
+		return dberr.New(dberr.ProgramLimitExceeded, "value too large for index %q on %s.%s: index keys hold at most %d bytes "+
+			"of encoded value (TEXT values up to %d bytes without NUL characters)",
+			ix.Name, tb.Name, ix.Column, btree.MaxKeySize-ridKeySuffix, btree.MaxKeySize-ridKeySuffix-3)
 	}
 	return err
 }
+
+// ridKeySuffix is the RID appended to every index key.
+const ridKeySuffix = 6
 
 // checkRow coerces values to column types and enforces NOT NULL.
 func checkRow(tb *catalog.Table, row []types.Value) error {
@@ -558,7 +565,7 @@ func checkRow(tb *catalog.Table, row []types.Value) error {
 			return fmt.Errorf("column %q: %w", c.Name, err)
 		}
 		if v.IsNull() && c.NotNull {
-			return fmt.Errorf("null value in column %q violates not-null constraint", c.Name)
+			return dberr.New(dberr.NotNullViolation, "null value in column %q violates not-null constraint", c.Name)
 		}
 		row[i] = v
 	}
@@ -584,7 +591,7 @@ func (s *Session) insertRow(t *txn.Txn, tb *catalog.Table, row []types.Value) er
 func (s *Session) insert(st *sql.Insert, t *txn.Txn) (int, error) {
 	tb, ok := s.db.cat.Table(st.Table)
 	if !ok {
-		return 0, fmt.Errorf("table %q does not exist", st.Table)
+		return 0, dberr.New(dberr.UndefinedTable, "table %q does not exist", st.Table)
 	}
 	positions := make([]int, 0, len(tb.Columns))
 	if len(st.Columns) == 0 {
@@ -596,10 +603,10 @@ func (s *Session) insert(st *sql.Insert, t *txn.Txn) (int, error) {
 		for _, c := range st.Columns {
 			i := tb.ColumnIndex(c)
 			if i < 0 {
-				return 0, fmt.Errorf("column %q of table %q does not exist", c, tb.Name)
+				return 0, dberr.New(dberr.UndefinedTable, "column %q of table %q does not exist", c, tb.Name)
 			}
 			if seen[i] {
-				return 0, fmt.Errorf("column %q specified more than once", c)
+				return 0, dberr.New(dberr.DuplicateColumn, "column %q specified more than once", c)
 			}
 			seen[i] = true
 			positions = append(positions, i)
@@ -607,7 +614,7 @@ func (s *Session) insert(st *sql.Insert, t *txn.Txn) (int, error) {
 	}
 	for n, exprs := range st.Rows {
 		if len(exprs) != len(positions) {
-			return n, fmt.Errorf("INSERT has %d expressions but %d target columns", len(exprs), len(positions))
+			return n, dberr.New(dberr.SyntaxError, "INSERT has %d expressions but %d target columns", len(exprs), len(positions))
 		}
 		row := make([]types.Value, len(tb.Columns))
 		for i, e := range exprs {
@@ -656,7 +663,7 @@ func (s *Session) collect(tb *catalog.Table, where sql.Expr) ([]target, error) {
 func (s *Session) update(st *sql.Update, t *txn.Txn) (int, error) {
 	tb, ok := s.db.cat.Table(st.Table)
 	if !ok {
-		return 0, fmt.Errorf("table %q does not exist", st.Table)
+		return 0, dberr.New(dberr.UndefinedTable, "table %q does not exist", st.Table)
 	}
 	type setter struct {
 		col int
@@ -666,7 +673,7 @@ func (s *Session) update(st *sql.Update, t *txn.Txn) (int, error) {
 	for _, a := range st.Sets {
 		col := tb.ColumnIndex(a.Column)
 		if col < 0 {
-			return 0, fmt.Errorf("column %q of table %q does not exist", a.Column, tb.Name)
+			return 0, dberr.New(dberr.UndefinedTable, "column %q of table %q does not exist", a.Column, tb.Name)
 		}
 		fn, err := exec.CompileRowExpr(a.Value, tb)
 		if err != nil {
@@ -720,7 +727,7 @@ func (s *Session) update(st *sql.Update, t *txn.Txn) (int, error) {
 func (s *Session) delete(st *sql.Delete, t *txn.Txn) (int, error) {
 	tb, ok := s.db.cat.Table(st.Table)
 	if !ok {
-		return 0, fmt.Errorf("table %q does not exist", st.Table)
+		return 0, dberr.New(dberr.UndefinedTable, "table %q does not exist", st.Table)
 	}
 	targets, err := s.collect(tb, st.Where)
 	if err != nil {
@@ -789,7 +796,7 @@ func (db *DB) Describe(name string) (string, error) {
 	}
 	tb, ok := db.cat.Table(name)
 	if !ok {
-		return "", fmt.Errorf("table %q does not exist", name)
+		return "", dberr.New(dberr.UndefinedTable, "table %q does not exist", name)
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "Table %q (heap starts at page %d)\n", tb.Name, tb.Heap)

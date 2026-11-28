@@ -83,7 +83,12 @@ func (*Between) expr()   {}
 func (*Like) expr()      {}
 func (*FuncCall) expr()  {}
 
-func (e *Literal) String() string { return e.Value.SQL() }
+func (e *Literal) String() string {
+	if (e.Value.T == types.Int && e.Value.I < 0) || (e.Value.T == types.Float && e.Value.F < 0) {
+		return "(" + e.Value.SQL() + ")" // never print "--", which would start a comment
+	}
+	return e.Value.SQL()
+}
 
 func (e *ColumnRef) String() string {
 	if e.Table != "" {

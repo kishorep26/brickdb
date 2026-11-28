@@ -1,11 +1,11 @@
 package exec
 
 import (
-	"errors"
-	"fmt"
 	"math"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/kishorep26/brickdb/dberr"
 
 	"github.com/kishorep26/brickdb/sql"
 	"github.com/kishorep26/brickdb/types"
@@ -18,6 +18,7 @@ type Row = []types.Value
 type Column struct {
 	Table string // qualifier (table name or alias); empty for computed columns
 	Name  string
+	Type  types.Type // static type when known (table columns); Null = unknown
 }
 
 // evalFn evaluates a compiled expression against a row.
@@ -40,13 +41,13 @@ func (s *scope) resolve(c *sql.ColumnRef) (int, error) {
 	for i, col := range s.cols {
 		if col.Name == c.Column && (c.Table == "" || c.Table == col.Table) {
 			if idx >= 0 {
-				return 0, fmt.Errorf("column reference %q is ambiguous", c.String())
+				return 0, dberr.New(dberr.AmbiguousColumn, "column reference %q is ambiguous", c.String())
 			}
 			idx = i
 		}
 	}
 	if idx < 0 {
-		return 0, fmt.Errorf("column %q does not exist", c.String())
+		return 0, dberr.New(dberr.UndefinedColumn, "column %q does not exist", c.String())
 	}
 	return idx, nil
 }
@@ -71,7 +72,7 @@ func compile(e sql.Expr, s *scope) (evalFn, error) {
 		return func(Row) (types.Value, error) { return v, nil }, nil
 	case *sql.ColumnRef:
 		if s.agg {
-			return nil, fmt.Errorf("column %q must appear in the GROUP BY clause or be used in an aggregate function", e.String())
+			return nil, dberr.New(dberr.GroupingError, "column %q must appear in the GROUP BY clause or be used in an aggregate function", e.String())
 		}
 		i, err := s.resolve(e)
 		if err != nil {
@@ -90,7 +91,7 @@ func compile(e sql.Expr, s *scope) (evalFn, error) {
 					return types.Value{}, err
 				}
 				if v.T != types.Bool {
-					return types.Value{}, fmt.Errorf("argument of NOT must be boolean, not %v", v.T)
+					return types.Value{}, dberr.New(dberr.DatatypeMismatch, "argument of NOT must be boolean, not %v", v.T)
 				}
 				return types.NewBool(!v.B), nil
 			}, nil
@@ -109,6 +110,9 @@ func compile(e sql.Expr, s *scope) (evalFn, error) {
 		}
 		r, err := compile(e.R, s)
 		if err != nil {
+			return nil, err
+		}
+		if err := checkComparable(e, s); err != nil {
 			return nil, err
 		}
 		return binaryOp(e.Op, l, r), nil
@@ -203,17 +207,67 @@ func compile(e sql.Expr, s *scope) (evalFn, error) {
 				return types.Value{}, err
 			}
 			if v.T != types.Text || pv.T != types.Text {
-				return types.Value{}, errors.New("LIKE requires text operands")
+				return types.Value{}, dberr.New(dberr.DatatypeMismatch, "LIKE requires text operands")
 			}
 			return types.NewBool(likeMatch(v.S, pv.S) != e.Not), nil
 		}, nil
 	case *sql.FuncCall:
 		if aggregateFuncs[e.Name] {
-			return nil, fmt.Errorf("aggregate function %s is not allowed here", e.Name)
+			return nil, dberr.New(dberr.GroupingError, "aggregate function %s is not allowed here", e.Name)
 		}
 		return compileScalarFunc(e, s)
 	}
-	return nil, fmt.Errorf("unsupported expression %s", e.String())
+	return nil, dberr.New(dberr.FeatureNotSupported, "unsupported expression %s", e.String())
+}
+
+// staticType infers the type of e when it is evident at plan time; Null
+// means unknown (the check is then left to run time).
+func staticType(e sql.Expr, s *scope) types.Type {
+	switch e := e.(type) {
+	case *sql.Literal:
+		return e.Value.T
+	case *sql.ColumnRef:
+		if s.agg {
+			return types.Null
+		}
+		if i, err := s.resolve(e); err == nil {
+			return s.cols[i].Type
+		}
+	case *sql.Binary:
+		switch e.Op {
+		case "+", "-", "*", "/", "%":
+			l, r := staticType(e.L, s), staticType(e.R, s)
+			switch {
+			case l == types.Int && r == types.Int:
+				return types.Int
+			case (l == types.Int || l == types.Float) && (r == types.Int || r == types.Float):
+				return types.Float
+			}
+		case "||":
+			return types.Text
+		case "=", "<>", "<", "<=", ">", ">=", "AND", "OR":
+			return types.Bool
+		}
+	}
+	return types.Null
+}
+
+// checkComparable rejects comparisons between statically incompatible
+// types (for example FLOAT = TEXT) at plan time, so every plan -- a hash
+// join included -- reports the same error instead of silently matching
+// nothing.
+func checkComparable(e *sql.Binary, s *scope) error {
+	switch e.Op {
+	case "=", "<>", "<", "<=", ">", ">=":
+	default:
+		return nil
+	}
+	l, r := staticType(e.L, s), staticType(e.R, s)
+	numeric := func(t types.Type) bool { return t == types.Int || t == types.Float }
+	if l == types.Null || r == types.Null || l == r || (numeric(l) && numeric(r)) {
+		return nil
+	}
+	return dberr.New(dberr.DatatypeMismatch, "operator does not exist: %v %s %v", l, e.Op, r)
 }
 
 func not(f evalFn) evalFn {
@@ -230,7 +284,7 @@ func asBool(v types.Value, op string) (types.Value, error) {
 	if v.IsNull() || v.T == types.Bool {
 		return v, nil
 	}
-	return types.Value{}, fmt.Errorf("argument of %s must be boolean, not %v", op, v.T)
+	return types.Value{}, dberr.New(dberr.DatatypeMismatch, "argument of %s must be boolean, not %v", op, v.T)
 }
 
 func binaryOp(op string, l, r evalFn) evalFn {
@@ -311,7 +365,7 @@ func binaryOp(op string, l, r evalFn) evalFn {
 
 func compileScalarFunc(e *sql.FuncCall, s *scope) (evalFn, error) {
 	if e.Star || e.Distinct {
-		return nil, fmt.Errorf("invalid use of * or DISTINCT in %s", e.Name)
+		return nil, dberr.New(dberr.InvalidParameter, "invalid use of * or DISTINCT in %s", e.Name)
 	}
 	var args []evalFn
 	for _, a := range e.Args {
@@ -323,7 +377,7 @@ func compileScalarFunc(e *sql.FuncCall, s *scope) (evalFn, error) {
 	}
 	arity := func(n int) error {
 		if len(args) != n {
-			return fmt.Errorf("function %s takes %d argument(s)", e.Name, n)
+			return dberr.New(dberr.InvalidParameter, "function %s takes %d argument(s)", e.Name, n)
 		}
 		return nil
 	}
@@ -341,7 +395,7 @@ func compileScalarFunc(e *sql.FuncCall, s *scope) (evalFn, error) {
 	}
 	text := func(name string, v types.Value) error {
 		if v.T != types.Text {
-			return fmt.Errorf("function %s requires text, got %v", name, v.T)
+			return dberr.New(dberr.DatatypeMismatch, "function %s requires text, got %v", name, v.T)
 		}
 		return nil
 	}
@@ -368,17 +422,18 @@ func compileScalarFunc(e *sql.FuncCall, s *scope) (evalFn, error) {
 			switch v.T {
 			case types.Int:
 				if v.I < 0 {
-					return types.NewInt(-v.I), nil
+					r, err := types.SubInt(0, v.I) // ABS(MinInt64) overflows
+					return types.NewInt(r), err
 				}
 				return v, nil
 			case types.Float:
 				return types.NewFloat(math.Abs(v.F)), nil
 			}
-			return v, fmt.Errorf("function ABS requires a number, got %v", v.T)
+			return v, dberr.New(dberr.DatatypeMismatch, "function ABS requires a number, got %v", v.T)
 		})
 	case "COALESCE":
 		if len(args) == 0 {
-			return nil, errors.New("function COALESCE requires arguments")
+			return nil, dberr.New(dberr.InvalidParameter, "function COALESCE requires arguments")
 		}
 		return func(r Row) (types.Value, error) {
 			for _, a := range args {
@@ -390,7 +445,7 @@ func compileScalarFunc(e *sql.FuncCall, s *scope) (evalFn, error) {
 			return types.Value{}, nil
 		}, nil
 	}
-	return nil, fmt.Errorf("function %s does not exist", strings.ToLower(e.Name))
+	return nil, dberr.New(dberr.UndefinedFunction, "function %s does not exist", strings.ToLower(e.Name))
 }
 
 // likeMatch implements SQL LIKE with % (any run) and _ (one character).

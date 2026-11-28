@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"sort"
 
+	"github.com/kishorep26/brickdb/dberr"
+
 	"github.com/kishorep26/brickdb/btree"
 	"github.com/kishorep26/brickdb/buffer"
 	"github.com/kishorep26/brickdb/heap"
@@ -178,7 +180,7 @@ func encodeTable(t *Table) ([]byte, error) {
 // CreateTable creates a table's heap file and catalog record.
 func (c *Catalog) CreateTable(m buffer.Mutator, name string, cols []Column) (*Table, error) {
 	if _, exists := c.tables[name]; exists {
-		return nil, fmt.Errorf("table %q already exists", name)
+		return nil, dberr.New(dberr.DuplicateObject, "table %q already exists", name)
 	}
 	h, err := heap.Create(c.pool, m)
 	if err != nil {
@@ -200,7 +202,7 @@ func (c *Catalog) CreateTable(m buffer.Mutator, name string, cols []Column) (*Ta
 // caller is responsible for populating it from existing rows.
 func (c *Catalog) AddIndex(m buffer.Mutator, t *Table, ix *Index) (*btree.Tree, error) {
 	if tt, _ := c.IndexByName(ix.Name); tt != nil {
-		return nil, fmt.Errorf("index %q already exists", ix.Name)
+		return nil, dberr.New(dberr.DuplicateObject, "index %q already exists", ix.Name)
 	}
 	tree, err := btree.Create(c.pool, m)
 	if err != nil {
@@ -222,7 +224,7 @@ func (c *Catalog) AddIndex(m buffer.Mutator, t *Table, ix *Index) (*btree.Tree, 
 func (c *Catalog) DropTable(m buffer.Mutator, name string) error {
 	t, ok := c.tables[name]
 	if !ok {
-		return fmt.Errorf("table %q does not exist", name)
+		return dberr.New(dberr.UndefinedTable, "table %q does not exist", name)
 	}
 	if err := c.heap.Delete(m, t.rid); err != nil {
 		return err

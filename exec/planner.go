@@ -2,9 +2,10 @@ package exec
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
 	"strings"
+
+	"github.com/kishorep26/brickdb/dberr"
 
 	"github.com/kishorep26/brickdb/buffer"
 	"github.com/kishorep26/brickdb/catalog"
@@ -55,10 +56,10 @@ func (p *Planner) resolveFrom(s *sql.Select) ([]fromItem, error) {
 	for _, r := range refs {
 		t, ok := p.Cat.Table(r.Name)
 		if !ok {
-			return nil, fmt.Errorf("table %q does not exist", r.Name)
+			return nil, dberr.New(dberr.UndefinedTable, "table %q does not exist", r.Name)
 		}
 		if seen[r.Ref()] {
-			return nil, fmt.Errorf("table name %q specified more than once", r.Ref())
+			return nil, dberr.New(dberr.DuplicateObject, "table name %q specified more than once", r.Ref())
 		}
 		seen[r.Ref()] = true
 		items = append(items, fromItem{ref: r.Ref(), table: t, cols: tableColumns(r.Ref(), t)})
@@ -77,13 +78,13 @@ func tablesOf(e sql.Expr, items []fromItem) (map[int]bool, error) {
 			}
 			if it.table.ColumnIndex(r.Column) >= 0 {
 				if found >= 0 {
-					return nil, fmt.Errorf("column reference %q is ambiguous", r.String())
+					return nil, dberr.New(dberr.AmbiguousColumn, "column reference %q is ambiguous", r.String())
 				}
 				found = i
 			}
 		}
 		if found < 0 {
-			return nil, fmt.Errorf("column %q does not exist", r.String())
+			return nil, dberr.New(dberr.UndefinedColumn, "column %q does not exist", r.String())
 		}
 		out[found] = true
 	}
@@ -115,7 +116,7 @@ func compilePred(es []sql.Expr, s *scope) (*predicate, error) {
 // and DELETE).
 func (p *Planner) PlanAccess(t *catalog.Table, where sql.Expr) (RIDSource, error) {
 	if where != nil && len(aggregates(where, nil)) > 0 {
-		return nil, errors.New("aggregate functions are not allowed in WHERE")
+		return nil, dberr.New(dberr.GroupingError, "aggregate functions are not allowed in WHERE")
 	}
 	return p.access(fromItem{ref: t.Name, table: t, cols: tableColumns(t.Name, t)}, conjuncts(where))
 }
@@ -276,7 +277,7 @@ func (p *Planner) PlanSelect(s *sql.Select) (Operator, error) {
 	var cs []*conj
 	for _, e := range all {
 		if len(aggregates(e, nil)) > 0 {
-			return nil, errors.New("aggregate functions are not allowed in WHERE or ON")
+			return nil, dberr.New(dberr.GroupingError, "aggregate functions are not allowed in WHERE or ON")
 		}
 		ts, err := tablesOf(e, items)
 		if err != nil {
@@ -346,6 +347,13 @@ func (p *Planner) planJoin(left Operator, leftCols []Column, joined map[int]bool
 	combined := &scope{cols: append(append([]Column(nil), leftCols...), inner.cols...)}
 	innerScope := &scope{cols: inner.cols}
 	leftScope := &scope{cols: leftCols}
+	for _, e := range joinConds {
+		if b, ok := e.(*sql.Binary); ok {
+			if err := checkComparable(b, combined); err != nil {
+				return nil, err
+			}
+		}
+	}
 
 	// Equi-join candidates: one side references only the inner table, the
 	// other only already-joined tables.
@@ -471,7 +479,7 @@ func (p *Planner) planOutput(s *sql.Select, cur Operator, cols []Column) (Operat
 	}
 	for _, g := range s.GroupBy {
 		if len(aggregates(g, nil)) > 0 {
-			return nil, errors.New("aggregate functions are not allowed in GROUP BY")
+			return nil, dberr.New(dberr.GroupingError, "aggregate functions are not allowed in GROUP BY")
 		}
 	}
 	base := &scope{cols: cols}
@@ -502,13 +510,13 @@ func (p *Planner) planOutput(s *sql.Select, cur Operator, cols []Column) (Operat
 			switch {
 			case fc.Star:
 				if fc.Name != "COUNT" {
-					return nil, fmt.Errorf("%s(*) is not supported", fc.Name)
+					return nil, dberr.New(dberr.FeatureNotSupported, "%s(*) is not supported", fc.Name)
 				}
 			case len(fc.Args) != 1:
-				return nil, fmt.Errorf("aggregate %s takes exactly one argument", fc.Name)
+				return nil, dberr.New(dberr.GroupingError, "aggregate %s takes exactly one argument", fc.Name)
 			default:
 				if len(aggregates(fc.Args[0], nil)) > 0 {
-					return nil, errors.New("aggregate function calls cannot be nested")
+					return nil, dberr.New(dberr.GroupingError, "aggregate function calls cannot be nested")
 				}
 				f, err := compile(fc.Args[0], base)
 				if err != nil {
@@ -531,7 +539,7 @@ func (p *Planner) planOutput(s *sql.Select, cur Operator, cols []Column) (Operat
 		}
 		projScope = post
 	} else if s.Having != nil {
-		return nil, errors.New("HAVING requires GROUP BY or an aggregate")
+		return nil, dberr.New(dberr.GroupingError, "HAVING requires GROUP BY or an aggregate")
 	}
 
 	proj := &Project{child: cur}
@@ -539,7 +547,7 @@ func (p *Planner) planOutput(s *sql.Select, cur Operator, cols []Column) (Operat
 	for _, it := range s.Items {
 		if it.Star {
 			if projScope.agg {
-				return nil, errors.New("SELECT * is not allowed with GROUP BY or aggregates")
+				return nil, dberr.New(dberr.GroupingError, "SELECT * is not allowed with GROUP BY or aggregates")
 			}
 			n := 0
 			for i, c := range cols {
@@ -554,9 +562,9 @@ func (p *Planner) planOutput(s *sql.Select, cur Operator, cols []Column) (Operat
 			}
 			if n == 0 {
 				if it.Table != "" {
-					return nil, fmt.Errorf("missing FROM-clause entry for table %q", it.Table)
+					return nil, dberr.New(dberr.UndefinedTable, "missing FROM-clause entry for table %q", it.Table)
 				}
-				return nil, errors.New("SELECT * with no tables specified is not valid")
+				return nil, dberr.New(dberr.InvalidParameter, "SELECT * with no tables specified is not valid")
 			}
 			continue
 		}
@@ -576,7 +584,7 @@ func (p *Planner) planOutput(s *sql.Select, cur Operator, cols []Column) (Operat
 		k := sortKey{col: -1, desc: o.Desc, text: o.Expr.String()}
 		if lit, ok := o.Expr.(*sql.Literal); ok && lit.Value.T == types.Int {
 			if lit.Value.I < 1 || lit.Value.I > int64(visible) {
-				return nil, fmt.Errorf("ORDER BY position %d is not in select list", lit.Value.I)
+				return nil, dberr.New(dberr.InvalidParameter, "ORDER BY position %d is not in select list", lit.Value.I)
 			}
 			k.col = int(lit.Value.I - 1)
 		}
@@ -595,7 +603,7 @@ func (p *Planner) planOutput(s *sql.Select, cur Operator, cols []Column) (Operat
 					}
 				}
 				if match == -2 {
-					return nil, fmt.Errorf("ORDER BY %q is ambiguous", cr.Column)
+					return nil, dberr.New(dberr.AmbiguousColumn, "ORDER BY %q is ambiguous", cr.Column)
 				}
 				k.col = match
 			}
@@ -610,7 +618,7 @@ func (p *Planner) planOutput(s *sql.Select, cur Operator, cols []Column) (Operat
 		}
 		if k.col < 0 {
 			if s.Distinct {
-				return nil, errors.New("for SELECT DISTINCT, ORDER BY expressions must appear in select list")
+				return nil, dberr.New(dberr.InvalidParameter, "for SELECT DISTINCT, ORDER BY expressions must appear in select list")
 			}
 			f, err := compile(o.Expr, projScope)
 			if err != nil {
@@ -660,14 +668,14 @@ func (p *Planner) planOutput(s *sql.Select, cur Operator, cols []Column) (Operat
 
 func constInt(e sql.Expr, what string) (int64, error) {
 	if !isConst(e) {
-		return 0, fmt.Errorf("%s must be a constant", what)
+		return 0, dberr.New(dberr.InvalidParameter, "%s must be a constant", what)
 	}
 	v, err := EvalConst(e)
 	if err != nil {
 		return 0, err
 	}
 	if v.T != types.Int || v.I < 0 {
-		return 0, fmt.Errorf("%s must be a non-negative integer", what)
+		return 0, dberr.New(dberr.InvalidParameter, "%s must be a non-negative integer", what)
 	}
 	return v.I, nil
 }
@@ -676,7 +684,7 @@ func constInt(e sql.Expr, what string) (int64, error) {
 // for UPDATE ... SET).
 func CompileRowExpr(e sql.Expr, t *catalog.Table) (func(Row) (types.Value, error), error) {
 	if len(aggregates(e, nil)) > 0 {
-		return nil, errors.New("aggregate functions are not allowed in UPDATE")
+		return nil, dberr.New(dberr.GroupingError, "aggregate functions are not allowed in UPDATE")
 	}
 	f, err := compile(e, &scope{cols: tableColumns(t.Name, t)})
 	if err != nil {

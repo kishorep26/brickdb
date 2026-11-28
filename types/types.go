@@ -8,8 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/bits"
 	"strconv"
 	"strings"
+
+	"github.com/kishorep26/brickdb/dberr"
 )
 
 // Type is a SQL column type.
@@ -132,7 +135,7 @@ func Compare(a, b Value) (int, error) {
 		return cmp3(x < y, x > y), nil
 	}
 	if a.T != b.T {
-		return 0, fmt.Errorf("%w: cannot compare %v with %v", ErrTypeMismatch, a.T, b.T)
+		return 0, dberr.New(dberr.DatatypeMismatch, "%w: cannot compare %v with %v", ErrTypeMismatch, a.T, b.T)
 	}
 	switch a.T {
 	case Text:
@@ -140,7 +143,7 @@ func Compare(a, b Value) (int, error) {
 	case Bool:
 		return cmp3(!a.B && b.B, a.B && !b.B), nil
 	}
-	return 0, fmt.Errorf("%w: cannot compare %v", ErrTypeMismatch, a.T)
+	return 0, dberr.New(dberr.DatatypeMismatch, "%w: cannot compare %v", ErrTypeMismatch, a.T)
 }
 
 // CompareNullsFirst orders values with NULL before everything else; used by
@@ -189,25 +192,31 @@ func Arith(op string, a, b Value) (Value, error) {
 		return NewText(a.String() + b.String()), nil
 	}
 	if !isNum(a) || !isNum(b) {
-		return Value{}, fmt.Errorf("%w: %v %s %v", ErrTypeMismatch, a.T, op, b.T)
+		return Value{}, dberr.New(dberr.DatatypeMismatch, "%w: %v %s %v", ErrTypeMismatch, a.T, op, b.T)
 	}
 	if a.T == Int && b.T == Int {
 		x, y := a.I, b.I
 		switch op {
 		case "+":
-			return NewInt(x + y), nil
+			r, err := AddInt(x, y)
+			return NewInt(r), err
 		case "-":
-			return NewInt(x - y), nil
+			r, err := SubInt(x, y)
+			return NewInt(r), err
 		case "*":
-			return NewInt(x * y), nil
+			r, err := MulInt(x, y)
+			return NewInt(r), err
 		case "/":
 			if y == 0 {
-				return Value{}, errors.New("division by zero")
+				return Value{}, dberr.New(dberr.DivisionByZero, "division by zero")
+			}
+			if x == math.MinInt64 && y == -1 {
+				return Value{}, ErrIntegerOutOfRange
 			}
 			return NewInt(x / y), nil
 		case "%":
 			if y == 0 {
-				return Value{}, errors.New("division by zero")
+				return Value{}, dberr.New(dberr.DivisionByZero, "division by zero")
 			}
 			return NewInt(x % y), nil
 		}
@@ -222,16 +231,60 @@ func Arith(op string, a, b Value) (Value, error) {
 		return NewFloat(x * y), nil
 	case "/":
 		if y == 0 {
-			return Value{}, errors.New("division by zero")
+			return Value{}, dberr.New(dberr.DivisionByZero, "division by zero")
 		}
 		return NewFloat(x / y), nil
 	case "%":
 		if y == 0 {
-			return Value{}, errors.New("division by zero")
+			return Value{}, dberr.New(dberr.DivisionByZero, "division by zero")
 		}
 		return NewFloat(math.Mod(x, y)), nil
 	}
 	return Value{}, fmt.Errorf("unknown operator %s", op)
+}
+
+// ErrIntegerOutOfRange is returned when integer arithmetic overflows int64;
+// BrickDB reports it instead of silently wrapping (as PostgreSQL does).
+var ErrIntegerOutOfRange = dberr.New(dberr.NumericOutOfRange, "integer out of range")
+
+// AddInt returns x+y or ErrIntegerOutOfRange.
+func AddInt(x, y int64) (int64, error) {
+	s := x + y
+	if (x^s)&(y^s) < 0 {
+		return 0, ErrIntegerOutOfRange
+	}
+	return s, nil
+}
+
+// SubInt returns x-y or ErrIntegerOutOfRange.
+func SubInt(x, y int64) (int64, error) {
+	s := x - y
+	if (x^y)&(x^s) < 0 {
+		return 0, ErrIntegerOutOfRange
+	}
+	return s, nil
+}
+
+func absU(x int64) uint64 {
+	if x < 0 {
+		return uint64(-(x + 1)) + 1
+	}
+	return uint64(x)
+}
+
+// MulInt returns x*y or ErrIntegerOutOfRange.
+func MulInt(x, y int64) (int64, error) {
+	hi, lo := bits.Mul64(absU(x), absU(y))
+	neg := (x < 0) != (y < 0)
+	switch {
+	case hi != 0:
+		return 0, ErrIntegerOutOfRange
+	case neg && lo <= 1<<63:
+		return int64(-lo), nil // -lo wraps to MinInt64 exactly when lo == 1<<63
+	case !neg && lo < 1<<63:
+		return int64(lo), nil
+	}
+	return 0, ErrIntegerOutOfRange
 }
 
 // Coerce converts v to column type t for storage, allowing INT→FLOAT.
@@ -245,7 +298,7 @@ func Coerce(v Value, t Type) (Value, error) {
 	if t == Int && v.T == Float && v.F == math.Trunc(v.F) && math.Abs(v.F) < 1<<62 {
 		return NewInt(int64(v.F)), nil
 	}
-	return Value{}, fmt.Errorf("%w: cannot store %v value %s in %v column", ErrTypeMismatch, v.T, v.SQL(), t)
+	return Value{}, dberr.New(dberr.DatatypeMismatch, "%w: cannot store %v value %s in %v column", ErrTypeMismatch, v.T, v.SQL(), t)
 }
 
 // Row encoding: u16 column count, then for each value a type tag byte and a

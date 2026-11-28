@@ -7,6 +7,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/kishorep26/brickdb/dberr"
 	"github.com/kishorep26/brickdb/vfs"
 )
 
@@ -319,5 +320,63 @@ func TestConcurrentSessions(t *testing.T) {
 	}
 	if got := render(mustExec(t, s, "select n from c where id = 2")); got != "120" {
 		t.Fatalf("final count %s", got)
+	}
+}
+
+func TestIntegerOverflowAndTypedErrors(t *testing.T) {
+	_, s := newDB(t)
+	mustExec(t, s, "create table n (id int primary key, x int, f float, s text)")
+	mustExec(t, s, "insert into n values (1, 9223372036854775807, 1.5, 'a'), (2, 1, 2.0, 'b')")
+	ok := []struct{ q, want string }{
+		{"select -9223372036854775808", "-9223372036854775808"},
+		{"select -9223372036854775807 - 1", "-9223372036854775808"},
+		{"select 3037000499 * 3037000499", "9223372030926249001"},
+		{"select -4611686018427387904 * 2", "-9223372036854775808"},
+		{"select x from n where id = 1", "9223372036854775807"},
+	}
+	for _, tc := range ok {
+		if got := render(mustExec(t, s, tc.q)); got != tc.want {
+			t.Errorf("%s = %s, want %s", tc.q, got, tc.want)
+		}
+	}
+	bad := []struct{ q, code string }{
+		{"select 9223372036854775807 + 1", dberr.NumericOutOfRange},
+		{"select -9223372036854775808 - 1", dberr.NumericOutOfRange},
+		{"select 3037000500 * 3037000500", dberr.NumericOutOfRange},
+		{"select -(-9223372036854775808)", dberr.NumericOutOfRange},
+		{"select abs(-9223372036854775808)", dberr.NumericOutOfRange},
+		{"select -9223372036854775808 / -1", dberr.NumericOutOfRange},
+		{"select sum(x) from n", dberr.NumericOutOfRange},
+		{"select 1 / 0", dberr.DivisionByZero},
+		{"select * from nope", dberr.UndefinedTable},
+		{"select nope from n", dberr.UndefinedColumn},
+		{"insert into n values (1, 0, 0, 'dup')", dberr.UniqueViolation},
+		{"insert into n (x) values (1)", dberr.NotNullViolation},
+		{"create table n (a int)", dberr.DuplicateObject},
+		{"select x, count(*) from n", dberr.GroupingError},
+		{"select * from n where f = s", dberr.DatatypeMismatch},
+		{"select * from n a join n b on a.f = b.s", dberr.DatatypeMismatch},
+		{"select * from n a join n b on a.id = b.s", dberr.DatatypeMismatch},
+		{"commit", dberr.NoActiveTransaction},
+	}
+	for _, tc := range bad {
+		_, err := s.Exec(tc.q)
+		if got := dberr.Code(err); got != tc.code {
+			t.Errorf("%s: code %q (%v), want %q", tc.q, got, err, tc.code)
+		}
+	}
+	// AVG of large values does not overflow (it accumulates in float).
+	if got := render(mustExec(t, s, "select avg(x) > 0 from n")); got != "true" {
+		t.Errorf("avg: %s", got)
+	}
+}
+
+func TestIndexKeySizeLimit(t *testing.T) {
+	_, s := newDB(t)
+	mustExec(t, s, "create table w (id int primary key, s text); create index w_s on w (s)")
+	mustExec(t, s, fmt.Sprintf("insert into w values (1, '%s')", strings.Repeat("a", 247)))
+	_, err := s.Exec(fmt.Sprintf("insert into w values (2, '%s')", strings.Repeat("a", 248)))
+	if !dberr.Is(err, dberr.ProgramLimitExceeded) || !strings.Contains(err.Error(), "up to 247 bytes") {
+		t.Fatalf("248-byte key: %v", err)
 	}
 }

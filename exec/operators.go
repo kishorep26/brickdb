@@ -11,6 +11,8 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/kishorep26/brickdb/dberr"
+
 	"github.com/kishorep26/brickdb/btree"
 	"github.com/kishorep26/brickdb/buffer"
 	"github.com/kishorep26/brickdb/catalog"
@@ -53,7 +55,7 @@ func (p *predicate) eval(r Row) (bool, error) {
 		return false, err
 	}
 	if !v.IsNull() && v.T != types.Bool {
-		return false, fmt.Errorf("predicate %s must be boolean, not %v", p.text, v.T)
+		return false, dberr.New(dberr.DatatypeMismatch, "predicate %s must be boolean, not %v", p.text, v.T)
 	}
 	return truthy(v), nil
 }
@@ -61,7 +63,7 @@ func (p *predicate) eval(r Row) (bool, error) {
 func tableColumns(ref string, t *catalog.Table) []Column {
 	cols := make([]Column, len(t.Columns))
 	for i, c := range t.Columns {
-		cols[i] = Column{Table: ref, Name: c.Name}
+		cols[i] = Column{Table: ref, Name: c.Name, Type: c.Type}
 	}
 	return cols
 }
@@ -455,15 +457,24 @@ type HashJoin struct {
 	pos               int
 }
 
-// hashKey normalizes numerics so 1 and 1.0 hash equally.
+// hashKey normalizes numerics so 1 and 1.0 hash equally, and prefixes a
+// type class so values of different types can never collide (EncodeKey
+// itself is only order-preserving within one type).
 func hashKey(v types.Value) (string, bool) {
 	if v.IsNull() {
 		return "", false
 	}
+	class := byte('n')
+	switch v.T {
+	case types.Text:
+		class = 't'
+	case types.Bool:
+		class = 'b'
+	}
 	if v.T == types.Float && v.F == math.Trunc(v.F) && math.Abs(v.F) < 1<<62 {
 		v = types.NewInt(int64(v.F))
 	}
-	return string(types.EncodeKey(v)), true
+	return string(class) + string(types.EncodeKey(v)), true
 }
 
 // Columns implements Operator.
@@ -579,7 +590,11 @@ func (j *IndexNestedLoopJoin) Next() (Row, bool, error) {
 			}
 			cv, err := types.Coerce(v, colType)
 			if err != nil {
-				continue // incomparable value: cannot match
+				if _, cmpErr := types.Compare(v, types.Value{T: colType}); cmpErr != nil &&
+					!(v.T == types.Float && colType == types.Int) {
+					return nil, false, cmpErr // e.g. TEXT = INTEGER: an error, like the other operators
+				}
+				continue // comparable but unrepresentable (2.5 vs INTEGER): no match
 			}
 			j.prefix = types.EncodeKey(cv)
 			if j.it, err = tree.Seek(j.prefix); err != nil {
@@ -671,13 +686,19 @@ func (a *aggSpec) update(st *aggState, r Row) error {
 	case "SUM", "AVG":
 		switch v.T {
 		case types.Int:
-			st.sumI += v.I
+			if a.name == "SUM" && !st.isFloat {
+				s, err := types.AddInt(st.sumI, v.I)
+				if err != nil {
+					return err
+				}
+				st.sumI = s
+			}
 			st.sumF += float64(v.I)
 		case types.Float:
 			st.isFloat = true
 			st.sumF += v.F
 		default:
-			return fmt.Errorf("%s requires a numeric argument, got %v", a.name, v.T)
+			return dberr.New(dberr.DatatypeMismatch, "%s requires a numeric argument, got %v", a.name, v.T)
 		}
 	case "MIN", "MAX":
 		if st.count == 1 {

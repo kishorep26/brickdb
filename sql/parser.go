@@ -2,6 +2,7 @@ package sql
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 
@@ -686,6 +687,12 @@ func (p *parser) unary() (Expr, error) {
 		defer func() { p.depth-- }()
 		if p.depth > maxDepth {
 			return nil, p.errorf("expression nested too deeply")
+		}
+		// -9223372036854775808 is a valid INTEGER although its magnitude
+		// is not, so fold the sign into the literal for exactly that case.
+		if t := p.peek(); op == "-" && t.Kind == TNumber && t.Text == "9223372036854775808" {
+			p.next()
+			return &Literal{types.NewInt(math.MinInt64)}, nil
 		}
 		x, err := p.unary()
 		if err != nil {
