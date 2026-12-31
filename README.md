@@ -476,3 +476,7 @@ raft/     cluster/                                   consensus and replication
 server/   cmd/brickdb/  cmd/brickdb-wasm/  web/      interfaces
 docs/     scripts/                                   design notes, benchmark and demo scripts
 ```
+
+## License
+
+MIT. See [LICENSE](LICENSE).
