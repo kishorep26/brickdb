@@ -10,6 +10,7 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
+command -v psql >/dev/null || { echo "psql is required (macOS: brew install libpq; Debian/Ubuntu: apt install postgresql-client)" >&2; exit 1; }
 GO="${GO:-go}"
 DIR="$(mktemp -d "${TMPDIR:-/tmp}/brickdb-cluster.XXXXXX")"
 BIN="$DIR/brickdb"

@@ -29,6 +29,13 @@ jobs:
         run: |
           go test -run '^$' -fuzz FuzzBTree -fuzztime 20s ./btree
           go test -run '^$' -fuzz FuzzParser -fuzztime 20s ./sql
+          go test -run '^$' -fuzz FuzzDecodeMessage -fuzztime 10s ./cluster
+          go test -run '^$' -fuzz FuzzDecodeTxn -fuzztime 10s ./cluster
+      - name: Three-process cluster, leader killed mid-workload
+        if: runner.os == 'Linux'
+        run: |
+          command -v psql >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q postgresql-client; }
+          scripts/cluster_demo.sh
 
   lint:
     runs-on: ubuntu-latest
