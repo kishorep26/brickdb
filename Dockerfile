@@ -7,7 +7,7 @@
 # publishing), so it refuses to start without BRICKDB_PASSWORD. Auth is
 # cleartext and there is no TLS: publish the port on 127.0.0.1 (as above) or
 # a trusted network only.
-FROM golang:1.27.4-alpine3.24 AS build
+FROM golang:1.27.5-alpine3.24 AS build
 WORKDIR /src
 COPY go.mod ./
 COPY . .
