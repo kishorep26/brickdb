@@ -10,6 +10,12 @@ sharp checkpoints, and runs SQL through a planner and a Volcano-style
 executor. You can use it from an interactive shell, from `psql` over the
 PostgreSQL wire protocol, or in a browser via WebAssembly.
 
+Several nodes can run as one **replicated cluster**: the database is copied
+to every node with a Raft implementation written for this project, a
+transaction is acknowledged only once a majority has it, and the cluster
+keeps serving when a minority of nodes fail. See
+[Replication](#replication) below.
+
 It is a learning and portfolio project, not a production database. The goal
 was depth in each layer: page layouts, eviction, WAL rules, undo/redo,
 durability testing under simulated power loss, plan selection. It is not a
@@ -42,7 +48,12 @@ flowchart TD
     end
     REPL --> ENG
     PG --> ENG
+    PG -. "serve -node" .-> CL
     WASM --> ENG
+    CL["cluster/<br/>replicated sessions, apply loop,<br/>linearizable reads, TCP transport"]
+    CL --> RAFT["raft/<br/>deterministic Raft core,<br/>durable log file"]
+    CL --> ENG
+    RAFT --> VFS
     ENG["engine/<br/>sessions, DDL/DML, constraints,<br/>statement savepoints, checkpoints"]
     ENG --> SQL["sql/<br/>lexer + recursive-descent parser → AST"]
     ENG --> EXEC["exec/<br/>rule-based planner + Volcano operators"]
@@ -82,7 +93,9 @@ code contain no recovery logic of their own.
 | `exec`     | Planner (predicate pushdown, index selection, join choice, plan-time type checks) and operators |
 | `engine`   | Atomic database creation, recovery on open, sessions, autocommit/explicit transactions, constraints, row streaming |
 | `dberr`    | Typed errors carrying PostgreSQL SQLSTATE codes |
-| `server`   | PostgreSQL v3 simple-query protocol with connection limits, deadlines and optional password auth |
+| `server`   | PostgreSQL v3 simple-query protocol with connection limits, deadlines and optional password auth; serves a plain engine session or a replicated one through the same interface |
+| `raft`     | Raft as a deterministic state machine (no goroutines, timers or sockets): pre-vote, check-quorum, conflict hints, ReadIndex; an append-only, CRC-framed log file |
+| `cluster`  | Replication of the database over Raft: one log entry per transaction, exactly-once apply, linearizable reads, client outcomes (committed / aborted / unknown), TCP transport between nodes |
 | `vfs`      | File-system abstraction: OS, in-memory, and `PowerLoss` (volatile-until-fsync writes, torn WAL writes, fault injection) |
 
 Design notes for each layer are in [`docs/`](docs/).
@@ -167,6 +180,43 @@ Design notes for each layer are in [`docs/`](docs/).
   Comparisons between statically incompatible types (`FLOAT = TEXT`) are
   rejected at plan time, so every join algorithm reports the same error.
 
+## Replication
+
+`brickdb serve -node N -peers ...` runs a node of a fixed-size cluster
+(three or five nodes in practice). The design note is
+[`docs/replication.md`](docs/replication.md); the main decisions:
+
+- **Raft as a deterministic state machine.** `raft.Node` has no goroutines,
+  timers or sockets. Time and messages are passed in, messages to send come
+  back, and storage must be durable before a call returns. Every schedule of
+  crashes, partitions and message loss can therefore be replayed from a seed,
+  and that is how it is tested.
+- **One log entry per transaction, executed first on the leader.** The leader
+  runs a transaction in its own engine without committing, so a failing
+  statement never reaches the log. At `COMMIT` it proposes the statements as
+  one entry, and commits locally only after a majority has stored it.
+- **Exactly-once apply without a second file.** Each node stores the index of
+  the last applied entry in a table inside the database, updated in the same
+  engine transaction as the entry's effects. Crash recovery restores both or
+  neither.
+- **Linearizable reads.** A read first confirms, with one round of heartbeats,
+  that the node still leads, then waits for everything committed so far to be
+  applied. A leader cut off from the others fails the read instead of
+  returning old data.
+- **Three answers, never a wrong one.** Committed; definitely not committed
+  (SQLSTATE `40001`, `25006`); or unknown (`08007`), when the leader lost
+  contact after handing the transaction to Raft. The fault tests check that
+  a definite answer is never wrong in either direction.
+- **Statement replication with a divergence guard.** Entries hold SQL, which
+  is sound here because the SQL dialect has nothing node-local (no clock, no
+  random numbers). Each statement carries the leader's command tag, and a
+  replica whose result differs stops instead of continuing with different
+  data.
+
+What it does not do: change membership, compact the log, repair a diverged
+replica, or authenticate and encrypt traffic between nodes. The full list is
+at the end of the design note.
+
 ## What's supported
 
 **SQL**
@@ -203,6 +253,10 @@ Design notes for each layer are in [`docs/`](docs/).
   large length header allocates nothing until the bytes arrive. It refuses
   to listen on a non-loopback address without a password unless
   `-insecure` is given. Verified with `psql` 14.20, including password auth.
+- `brickdb serve -node N -peers ID=HOST:PORT,...` joins a replicated cluster.
+  `SHOW CLUSTER` reports the node's role, term, leader and log positions. A
+  follower refuses clients with SQLSTATE `25006` and the leader's address
+  (or serves possibly stale reads with `-follower-reads`).
 - WebAssembly build with a static playground page (`web/`).
 
 ## Limitations (what's not supported)
@@ -239,6 +293,13 @@ Design notes for each layer are in [`docs/`](docs/).
   default) get a clear error. Password authentication is cleartext with no
   TLS, cancel requests are ignored, and `psql` meta commands that query
   `pg_catalog` (`\d`) do not work.
+- **Replication:** fixed membership; no log compaction or snapshots, so the
+  Raft log grows forever and a returning node replays all of it; a diverged
+  replica stops and cannot be repaired in place; one writer at a time with no
+  group commit; followers do not forward writes; no authentication or
+  encryption between nodes; tested on one machine only (simulated faults and
+  separate processes on loopback), not on separate hosts and not with the
+  real Jepsen framework. Details in [`docs/replication.md`](docs/replication.md).
 - **WebAssembly:** the browser build is in-memory only (nothing persists across page loads).
 - **Range scans** copy one leaf at a time. A change to a leaf after it was
   copied is not seen by an iterator already past that point. (No current
@@ -255,30 +316,36 @@ Design notes for each layer are in [`docs/`](docs/).
 | **Power-loss tests** | `vfs.PowerLoss` keeps writes volatile until `Sync` and namespace changes volatile until `SyncDir`. It can cut power at a random operation, after which nothing more becomes durable although the process keeps running. On crash it keeps none, all, or a random subset of the unsynced writes, and may tear WAL writes. `TestPowerLossRandomized` runs random transactions (including large ones that force steal, rollbacks and checkpoints) for 4 crash cycles per seed. Each recovered table must equal the last acknowledged commit, or that plus the one commit in flight, and pass integrity checks. Regression tests cover a deleted WAL, a WAL from another database, a crash during database creation, and a failed commit fsync |
 | **Deliberate-bug check** | Building with `-tags brickdb_nowalrule` makes the buffer pool skip the WAL-before-data rule. The power-loss test then fails (first at seed 10: acknowledged commits differ after recovery), while the real code passed **150 seeds × 4 crash cycles** (`BRICKDB_POWERLOSS_SEEDS=150`) |
 | **Crash-injection harness** | `engine/crash_test.go` re-executes the test binary as a child process that commits multi-statement transactions. The parent kills it with `SIGKILL` at random times, or the child exits at injected points: right after an UPDATE is logged (optionally after first forcing the WAL and all dirty uncommitted pages to disk), before or after the commit fsync, and around the checkpoint page flush. After each of 12 cycles it verifies durability of reported commits, atomicity, and that every index matches its heap. Process kills keep the OS page cache, which is why the power-loss tests above exist |
-| Race detector | `go test -race ./...` is clean, including concurrent reader/writer sessions that check for consistent reads |
+| **Raft simulation** | `raft/sim_test.go` drives clusters of 1 to 7 nodes through seeded random schedules of crashes, fast reboots, paused processes, partitions, and dropped, duplicated and delayed messages, checking five safety invariants after every step and convergence at the end. Default run: 300 seeds, 7.3 million messages, 23,851 crashes, 5,445 partitions, 111,283 entries committed. Long run (`BRICKDB_SIM_SEEDS=2000`): **48.5 million messages, 157,522 crashes, 742,748 entries committed**. A second simulation keeps each node's log in the real log file on the power-loss file system (2,000 seeds: 52,546 power cuts) |
+| **Fault test of the replicated database** | `TestLinearizableUnderFaults` is Jepsen-style: clients read, overwrite and increment registers through SQL while a nemesis partitions the network and cuts nodes' power mid-write. Afterwards all nodes must hold identical data and every register's history must be linearizable (a Wing and Gong style checker in which operations of unknown outcome may take effect later or never). Default run: 1,131 acknowledged operations, 21 power cuts, 18 partitions, 33 leader changes; with `BRICKDB_JEPSEN_SEEDS=20`: 4,130 operations, 107 power cuts, 96 partitions, 158 leader changes. `TestPowerCutAtEveryDiskOperation` cuts power before each disk operation of a replicated commit |
+| **Deliberate-bug checks for replication** | Six planted bugs in the Raft core and its log file (such as committing an old-term entry, forgetting a vote across a restart, answering a read without confirming leadership) and four in the replication layer (such as acknowledging before a majority, or recording the applied index outside the transaction) are each required to make these tests fail. All ten are caught |
+| Processes and sockets | Three nodes on real sockets and files with fsync; the wire protocol in front of a cluster; `scripts/cluster_demo.sh` starts three processes, kills the leader with `SIGKILL` mid-workload and checks that each acknowledged transfer is recorded exactly once. The CI workflow has a step for it on Linux; that step has not run on GitHub yet |
+| Race detector | `go test -race ./...` is clean, including concurrent reader/writer sessions that check for consistent reads. Running the cluster tests repeatedly on two cores exposed a real bug: a commit could be reported as failed during shutdown and still take effect (see the design note) |
 
-Results from the last local run (Go 1.27.4, Apple M2):
+Results from the last local run (Go 1.27.5, Apple M2):
 
 ```
 $ go test -p 2 -race -count=1 ./...
 ok   github.com/kishorep26/brickdb/btree        2.9s
-ok   github.com/kishorep26/brickdb/buffer       1.3s
+ok   github.com/kishorep26/brickdb/buffer       1.4s
 ok   github.com/kishorep26/brickdb/catalog      1.2s
-ok   github.com/kishorep26/brickdb/cmd/brickdb  1.2s
-ok   github.com/kishorep26/brickdb/engine      39.7s   (10 power-loss seeds under -race)
+ok   github.com/kishorep26/brickdb/cluster     32.4s
+ok   github.com/kishorep26/brickdb/cmd/brickdb  1.1s
+ok   github.com/kishorep26/brickdb/engine      38.6s   (10 power-loss seeds under -race)
 ok   github.com/kishorep26/brickdb/exec         1.2s
 ok   github.com/kishorep26/brickdb/heap         1.3s
+ok   github.com/kishorep26/brickdb/raft        48.1s   (30 simulation seeds under -race)
 ok   github.com/kishorep26/brickdb/server       3.0s
 ok   github.com/kishorep26/brickdb/sql          1.2s
-ok   github.com/kishorep26/brickdb/storage      1.2s
+ok   github.com/kishorep26/brickdb/storage      1.3s
 ok   github.com/kishorep26/brickdb/txn          4.9s
-ok   github.com/kishorep26/brickdb/types        1.1s
+ok   github.com/kishorep26/brickdb/types        1.2s
 ok   github.com/kishorep26/brickdb/vfs          1.2s
 ok   github.com/kishorep26/brickdb/wal          1.2s
 ```
 
-Total statement coverage across all packages (`-coverpkg=./...`): 84.9%.
-`golangci-lint` v2.15.0 reports 0 issues for both native and `js/wasm`
+Total statement coverage across all packages (`-coverpkg=./...`): 85.4%.
+`golangci-lint` v2.16.0 reports 0 issues for both native and `js/wasm`
 targets, and `govulncheck` v1.10.0 reports no vulnerabilities.
 
 ## Benchmarks
@@ -313,6 +380,25 @@ that was an artifact: the in-memory test file system copied the whole file
 whenever it grew. Separately, the in-place leaf edits removed a full node
 decode and encode from each insert.
 
+### Replication
+
+Same machine, Go 1.27.5, default settings, real sockets on loopback and real
+files with fsync (`go test -run '^$' -bench . ./cluster`, range over two
+runs). All nodes shared the one SSD, so their fsyncs queued behind each
+other; with a disk per node the followers would not slow the leader down.
+
+| Benchmark | Time/op | Notes |
+|-----------|---------|-------|
+| `Commit/nodes=1/rows=1` | 5.6–5.8 ms | two fsyncs: the Raft log, then the engine's WAL |
+| `Commit/nodes=3/rows=1` | 14.8–15.9 ms | majority-acknowledged, three processes' worth of fsyncs on one disk |
+| `Commit/nodes=3/rows=100` | 15.3–15.6 ms | the cost is per transaction, not per row |
+| `Read/nodes=1` | 8 µs | linearizable point read |
+| `Read/nodes=3` | 41–42 µs | includes one heartbeat round to a majority |
+
+After the leader is killed with `SIGKILL`, another node accepted the next
+write 314–588 ms later in three runs of `scripts/cluster_demo.sh` (default
+election timeout of 300–600 ms; the figure includes starting `psql`).
+
 ### Against SQLite (same machine, same SQL scripts)
 
 Both command-line tools were fed identical SQL files on stdin, with output
@@ -338,7 +424,7 @@ CLI's statement parsing and output formatting. Reproduce with
 
 ## Running it
 
-Requires Go 1.27 or newer.
+Requires Go 1.27.5 or newer.
 
 ```sh
 make build                      # → bin/brickdb
@@ -350,10 +436,19 @@ make build                      # → bin/brickdb
 psql -h 127.0.0.1 -p 5433       # any user/database name is accepted
 BRICKDB_PASSWORD=secret ./bin/brickdb serve -addr 127.0.0.1:5433 mydata.db   # require a password
 
+# a three-node cluster (run one per machine, or all three on one with different ports and files)
+./bin/brickdb serve -node 1 -addr 127.0.0.1:5431 \
+  -peers 1=127.0.0.1:7001,2=127.0.0.1:7002,3=127.0.0.1:7003 \
+  -sql-peers 1=127.0.0.1:5431,2=127.0.0.1:5432,3=127.0.0.1:5433 node1.db
+psql -h 127.0.0.1 -p 5431 -c 'SHOW CLUSTER'
+make cluster-demo               # three processes, kill -9 the leader mid-workload, verify (needs psql)
+
 make race                       # tests with the race detector (includes crash and power-loss tests)
+BRICKDB_SIM_SEEDS=2000 go test -run TestSimulation ./raft          # more Raft fault schedules
+BRICKDB_JEPSEN_SEEDS=20 go test -run TestLinearizableUnderFaults ./cluster
 BRICKDB_POWERLOSS_SEEDS=150 go test -run TestPowerLossRandomized ./engine
 go test -tags brickdb_nowalrule -run TestPowerLossRandomized ./engine   # expected to FAIL
-make fuzz FUZZTIME=30s          # B+tree and parser fuzzers
+make fuzz FUZZTIME=30s          # B+tree, parser and replication-message fuzzers
 make bench BENCHTIME=1s
 make lint vuln                  # golangci-lint and govulncheck must be installed
 make wasm                       # builds web/brickdb.wasm + copies wasm_exec.js
@@ -377,6 +472,7 @@ project's verification.
 ```
 storage/  buffer/  heap/  btree/  wal/  txn/  vfs/   storage engine and recovery
 types/    sql/     catalog/  exec/  engine/  dberr/  query processing
+raft/     cluster/                                   consensus and replication
 server/   cmd/brickdb/  cmd/brickdb-wasm/  web/      interfaces
-docs/     scripts/                                   design notes, benchmark scripts
+docs/     scripts/                                   design notes, benchmark and demo scripts
 ```
