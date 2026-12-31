@@ -530,7 +530,11 @@ func (s *Session) commit() error {
 			s.rollback()
 			finish(pendingAbandoned)
 			n.fail(fmt.Errorf("transaction at log entry %d is committed in the cluster but could not be committed here: %w", p.index, werr))
-			return n.Err()
+			// Not a failure of the transaction: the cluster has it. Answer
+			// with the "may have committed" code so no client retries it as
+			// if nothing had happened.
+			return &Error{Code: dberr.ResolutionUnknown, Err: n.Err(),
+				Msg: "the transaction is committed in the cluster, but this node failed while applying it and has stopped: " + werr.Error()}
 		}
 		s.writes = nil
 		finish(pendingCommitted)

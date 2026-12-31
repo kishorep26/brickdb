@@ -101,7 +101,7 @@ type Config struct {
 type bug uint8
 
 const (
-	bugNone bug = iota
+	_ bug = iota
 	// bugAckBeforeMajority commits locally and answers the client as soon as
 	// the transaction is in the leader's own log.
 	bugAckBeforeMajority
@@ -320,7 +320,10 @@ func (n *Node) receive(m raft.Message) {
 	}
 }
 
-// do runs f on the goroutine that owns the Raft node.
+// do runs f on the goroutine that owns the Raft node. It returns nil if and
+// only if f ran. Once the run loop has taken a request it always finishes it,
+// so do waits for that even when the node is stopping: a caller must never be
+// told "stopped" about a proposal that was made anyway.
 func (n *Node) do(f func(rn *raft.Node) []raft.Message) error {
 	r := request{f: f, done: make(chan struct{})}
 	select {
@@ -328,12 +331,8 @@ func (n *Node) do(f func(rn *raft.Node) []raft.Message) error {
 	case <-n.stopc:
 		return n.stopErr()
 	}
-	select {
-	case <-r.done:
-		return nil
-	case <-n.stopc:
-		return n.stopErr()
-	}
+	<-r.done
+	return nil
 }
 
 func (n *Node) stopErr() error {

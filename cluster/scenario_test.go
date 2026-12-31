@@ -2,7 +2,11 @@ package cluster
 
 import (
 	"errors"
+	"fmt"
+	"math/rand"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -276,4 +280,75 @@ func TestSingleNode(t *testing.T) {
 		t.Fatalf("%d rows after restart", got)
 	}
 	c.converge()
+}
+
+// TestShutdownNeverMisreportsACommit stops a node cleanly while clients are
+// committing on it, over and over. A commit that was answered with a definite
+// error must not be in the database afterwards. On a single node whatever
+// reached the log is committed when the node comes back, so a transaction
+// that was handed to Raft and then reported as "not done" shows up here.
+func TestShutdownNeverMisreportsACommit(t *testing.T) {
+	rounds := 40
+	if testing.Short() {
+		rounds = 8
+	}
+	c := newCluster(t, 1, nil)
+	c.mustExec(c.leader(), "CREATE TABLE t (id INT PRIMARY KEY)")
+	type result struct {
+		id  int64
+		err error
+	}
+	var next atomic.Int64
+	var acked, refused, unknown int
+	rng := rand.New(rand.NewSource(1))
+	for round := 0; round < rounds; round++ {
+		l := c.leader()
+		var mu sync.Mutex
+		var results []result
+		var wg sync.WaitGroup
+		for w := 0; w < 4; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					id := next.Add(1)
+					_, err := l.exec(fmt.Sprintf("INSERT INTO t VALUES (%d)", id))
+					mu.Lock()
+					results = append(results, result{id, err})
+					mu.Unlock()
+					if errors.Is(err, errDown) || errors.Is(err, ErrClosed) || errors.Is(err, ErrUnknownOutcome) {
+						return // the node is going down
+					}
+				}
+			}()
+		}
+		time.Sleep(time.Duration(500+rng.Intn(4000)) * time.Microsecond)
+		c.stop(l)
+		wg.Wait()
+		c.start(l)
+		have := map[int64]bool{}
+		for _, row := range c.mustExec(c.leader(), "SELECT id FROM t")[0].Rows {
+			have[row[0].I] = true
+		}
+		for _, r := range results {
+			switch {
+			case r.err == nil:
+				acked++
+				if !have[r.id] {
+					t.Fatalf("round %d: insert %d was acknowledged but is gone after a clean restart", round, r.id)
+				}
+			case errors.Is(r.err, ErrUnknownOutcome):
+				unknown++
+			default:
+				refused++
+				if have[r.id] {
+					t.Fatalf("round %d: insert %d was answered with %q but is in the database", round, r.id, r.err)
+				}
+			}
+		}
+	}
+	t.Logf("%d shutdowns under load: %d inserts acknowledged, %d refused, %d with unknown outcome", rounds, acked, refused, unknown)
+	if acked == 0 || refused == 0 {
+		t.Fatalf("the test did not exercise both outcomes")
+	}
 }

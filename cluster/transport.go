@@ -221,7 +221,9 @@ func (t *TCPTransport) accept() {
 		t.wg.Add(1)
 		go func() {
 			defer t.wg.Done()
-			if err := t.readLoop(c); err != nil && !errors.Is(err, io.EOF) {
+			// readLoop returns only when the connection is over. A peer that
+			// hung up, or our own shutdown, is not worth a log line.
+			if err := t.readLoop(c); !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
 				t.Logger.Printf("raft transport: connection from %s: %v", c.RemoteAddr(), err)
 			}
 			t.untrack(c)

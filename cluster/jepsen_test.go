@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kishorep26/brickdb/engine"
 	"github.com/kishorep26/brickdb/raft"
 	"github.com/kishorep26/brickdb/sql"
 	"github.com/kishorep26/brickdb/txn"
@@ -151,6 +152,19 @@ func definiteFailure(err error) bool {
 		errors.Is(err, errDown) || errors.Is(err, txn.ErrLockTimeout) || errors.Is(err, txn.ErrDeadlock)
 }
 
+// errNoRegister is what a client gets from a node that shows no row for a
+// register. Every register is created, and acknowledged, before the first
+// client starts, so only a node serving an older state can answer like that.
+var errNoRegister = errors.New("the node shows no such register")
+
+// register returns the value a single-register query read.
+func register(res []*engine.Result) (int64, error) {
+	if len(res) != 1 || len(res[0].Rows) != 1 {
+		return 0, errNoRegister
+	}
+	return res[0].Rows[0][0].I, nil
+}
+
 const (
 	jepsenKeys  = 12
 	opsPerKey   = 60 // the checker handles 64 operations per register
@@ -239,7 +253,7 @@ func runJepsen(tb testing.TB, seed int64, size int, duration time.Duration, twea
 				err = tn.session(func(s *Session) error {
 					res, err := s.Exec(fmt.Sprintf("SELECT v FROM %s WHERE k = %d", jepsenTable, key))
 					if err == nil {
-						o.value = res[0].Rows[0][0].I
+						o.value, err = register(res)
 					}
 					return err
 				})
@@ -262,8 +276,12 @@ func runJepsen(tb testing.TB, seed int64, size int, duration time.Duration, twea
 						return err
 					}
 					res, err := s.Exec(fmt.Sprintf("SELECT v FROM %s WHERE k = %d", jepsenTable, key))
+					var v int64
 					if err == nil {
-						_, err = s.Exec(fmt.Sprintf("UPDATE %s SET v = %d WHERE k = %d", jepsenTable, res[0].Rows[0][0].I+1, key))
+						v, err = register(res)
+					}
+					if err == nil {
+						_, err = s.Exec(fmt.Sprintf("UPDATE %s SET v = %d WHERE k = %d", jepsenTable, v+1, key))
 					}
 					if err != nil {
 						// Nothing was sent to the cluster yet.
@@ -279,6 +297,8 @@ func runJepsen(tb testing.TB, seed int64, size int, duration time.Duration, twea
 			// instead of finishing before the first fault.
 			pause := time.Duration(4+rng.Intn(16)) * time.Millisecond
 			switch {
+			case errors.Is(err, errNoRegister):
+				t.Errorf("node %d answered a read of register %d with no row; the registers exist since before the first operation, so this is a stale read", tn.id, key)
 			case err == nil:
 				hint.Store(int64(tn.id))
 				record(key, o)
@@ -376,7 +396,9 @@ func runJepsen(tb testing.TB, seed int64, size int, duration time.Duration, twea
 		for attempt := 0; ; attempt++ {
 			res, err := c.leader().exec(fmt.Sprintf("SELECT v FROM %s WHERE k = %d", jepsenTable, key))
 			if err == nil {
-				v = res[0].Rows[0][0].I
+				v, err = register(res)
+			}
+			if err == nil {
 				break
 			}
 			if attempt > 100 {
@@ -384,7 +406,7 @@ func runJepsen(tb testing.TB, seed int64, size int, duration time.Duration, twea
 			}
 			time.Sleep(10 * time.Millisecond)
 		}
-		h := append(history[key], op{kind: opRead, value: v, call: final, ret: final + 1})
+		h := append(append([]op(nil), history[key]...), op{kind: opRead, value: v, call: final, ret: final + 1})
 		if !linearizable(h, 0) {
 			t.Fatalf("the history of register %d is not linearizable (%d operations, final value %d)", key, len(h), v)
 		}
