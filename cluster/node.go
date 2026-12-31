@@ -84,6 +84,11 @@ type Config struct {
 	// leader to be ready, a read to be confirmed, or a commit to reach a
 	// majority (default 10s).
 	WaitTimeout time.Duration
+	// MaxTxnBytes caps the statement text of one transaction (default
+	// 8 MiB, at most 32 MiB). A transaction is replicated as one log entry
+	// and an entry travels in one message, so without a cap a single huge
+	// transaction could never reach the other nodes.
+	MaxTxnBytes int
 	// FollowerReads lets a node that is not the leader answer reads from its
 	// own copy. Such reads can be stale.
 	FollowerReads bool
@@ -125,6 +130,9 @@ func (c *Config) defaults() {
 	}
 	if c.WaitTimeout <= 0 {
 		c.WaitTimeout = 10 * time.Second
+	}
+	if c.MaxTxnBytes <= 0 {
+		c.MaxTxnBytes = 8 << 20
 	}
 	if c.Seed == 0 {
 		c.Seed = time.Now().UnixNano()
@@ -210,6 +218,9 @@ func Open(db *engine.DB, st raft.Storage, cfg Config) (*Node, error) {
 	cfg.defaults()
 	if cfg.Transport == nil {
 		return nil, errors.New("cluster: Config.Transport is required")
+	}
+	if cfg.MaxTxnBytes > maxMessage/2 {
+		return nil, fmt.Errorf("cluster: MaxTxnBytes is %d; the most a message can carry safely is %d", cfg.MaxTxnBytes, maxMessage/2)
 	}
 	applied, err := bootstrap(db)
 	if err != nil {

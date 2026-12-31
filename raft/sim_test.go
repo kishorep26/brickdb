@@ -48,6 +48,8 @@ type simConfig struct {
 	// often holds only part of what the leader has, which is the state the
 	// subtler commit bugs need.
 	maxBatch int
+	// maxBatchBytes caps the data in one append message (0: the default).
+	maxBatchBytes int
 	// onDisk gives every node a FileStorage on a file system that models
 	// power loss, and pPowerCut (per node and step, in 1/1000) cuts a node's
 	// power in the middle of one of its next few disk operations. Whatever
@@ -214,7 +216,7 @@ func (s *sim) start(i int) {
 	sn.incarnation++
 	r := rand.New(rand.NewSource(s.seed*1000 + int64(i)*100 + int64(sn.incarnation)))
 	n, err := New(Config{ID: sn.id, Peers: s.peers(), ElectionTicks: 10, HeartbeatTicks: 2,
-		Rand: r.Int, MaxBatch: s.cfg.maxBatch}, sn.st)
+		Rand: r.Int, MaxBatch: s.cfg.maxBatch, MaxBatchBytes: s.cfg.maxBatchBytes}, sn.st)
 	if err != nil {
 		panic(err)
 	}
@@ -655,6 +657,7 @@ func TestSimulation(t *testing.T) {
 		nodes := []int{3, 5, 3, 5, 4, 2, 3, 5, 1, 7}[seed%10]
 		cfg := defaultSimConfig(nodes)
 		cfg.maxBatch = []int{8, 1, 64, 2}[seed%4]
+		cfg.maxBatchBytes = []int{0, 0, 1, 24, 0, 0}[seed%6]
 		stats, err := newSim(seed, cfg).run()
 		if err != nil {
 			t.Fatalf("seed %d (%d nodes): %v", seed, nodes, err)

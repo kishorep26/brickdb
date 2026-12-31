@@ -30,8 +30,10 @@ type Session struct {
 	explicit bool
 	// aborted is why the node rolled the open transaction back, if it did.
 	aborted error
-	// writes are the successful write statements of the open transaction.
+	// writes are the successful write statements of the open transaction;
+	// wbytes is an upper bound on their encoded size.
 	writes []statement
+	wbytes int
 	// holdsWrite is true while the session occupies the node's writer slot;
 	// term is the leadership term in which it took it.
 	holdsWrite bool
@@ -71,7 +73,7 @@ func (s *Session) rollback() {
 	if s.es.InTransaction() {
 		_, _ = s.es.ExecStmt(&sql.Rollback{})
 	}
-	s.writes = nil
+	s.writes, s.wbytes = nil, 0
 	if s.holdsWrite {
 		s.holdsWrite = false
 		s.isWriter.Store(false)
@@ -276,6 +278,11 @@ func (s *Session) write(st sql.Statement) (*engine.Result, error) {
 	if err != nil {
 		return nil, dberr.New(dberr.InternalError, "cannot replicate statement %q: %w", text, err)
 	}
+	if s.wbytes+len(text)+statementOverhead > n.cfg.MaxTxnBytes {
+		return nil, &Error{Code: dberr.ProgramLimitExceeded, Msg: fmt.Sprintf(
+			"this statement would make the transaction too large to replicate (limit: %d bytes of statements); split the work into smaller transactions",
+			n.cfg.MaxTxnBytes)}
+	}
 	if !s.holdsWrite {
 		if err := s.acquireWrite(); err != nil {
 			return nil, err
@@ -327,6 +334,7 @@ func (s *Session) write(st sql.Statement) (*engine.Result, error) {
 		return nil, err
 	}
 	s.writes = append(s.writes, statement{sql: text, tag: res.Tag})
+	s.wbytes += len(text) + statementOverhead
 	if implicit {
 		if err := s.commit(); err != nil {
 			return nil, err
@@ -536,7 +544,7 @@ func (s *Session) commit() error {
 			return &Error{Code: dberr.ResolutionUnknown, Err: n.Err(),
 				Msg: "the transaction is committed in the cluster, but this node failed while applying it and has stopped: " + werr.Error()}
 		}
-		s.writes = nil
+		s.writes, s.wbytes = nil, 0
 		finish(pendingCommitted)
 		s.releaseWrite()
 		return nil

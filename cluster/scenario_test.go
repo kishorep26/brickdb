@@ -352,3 +352,62 @@ func TestShutdownNeverMisreportsACommit(t *testing.T) {
 		t.Fatalf("the test did not exercise both outcomes")
 	}
 }
+
+// TestTransactionTooLarge checks the cap on one transaction's statements. A
+// transaction is one log entry and an entry travels in one message, so an
+// unbounded transaction could wedge replication for good.
+func TestTransactionTooLarge(t *testing.T) {
+	c := newCluster(t, 3, func(cfg *Config) { cfg.MaxTxnBytes = 2000 })
+	l := c.leader()
+	c.mustExec(l, "CREATE TABLE t (id INT PRIMARY KEY, v TEXT)")
+	wantLimit := func(err error) {
+		t.Helper()
+		var e *Error
+		if !errors.As(err, &e) || e.Code != dberr.ProgramLimitExceeded {
+			t.Fatalf("got %v, want SQLSTATE %s", err, dberr.ProgramLimitExceeded)
+		}
+	}
+	big := strings.Repeat("x", 3000)
+	// On its own: refused before anything runs.
+	_, err := l.exec("INSERT INTO t VALUES (1, '" + big + "')")
+	wantLimit(err)
+
+	// Inside a transaction only the statement that crosses the limit fails;
+	// what came before it can still be committed.
+	if err := l.session(func(s *Session) error {
+		if _, err := s.Exec("BEGIN"); err != nil {
+			return err
+		}
+		filler := strings.Repeat("y", 400)
+		inserted := 0
+		for id := 10; ; id++ {
+			_, err := s.Exec(fmt.Sprintf("INSERT INTO t VALUES (%d, '%s')", id, filler))
+			if err != nil {
+				wantLimit(err)
+				break
+			}
+			if inserted++; inserted > 10 {
+				t.Fatal("the limit was never reached")
+			}
+		}
+		if inserted == 0 {
+			t.Fatal("no statement fit")
+		}
+		if _, err := s.Exec("COMMIT"); err != nil {
+			return err
+		}
+		if got := count(t, c, "SELECT COUNT(*) FROM t"); got != int64(inserted) {
+			t.Fatalf("%d rows committed, %d statements succeeded", got, inserted)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// The limit is per transaction: the next one starts from zero.
+	c.mustExec(l, "INSERT INTO t VALUES (2, 'small')")
+	c.converge()
+
+	if _, err := Open(nil, nil, Config{Transport: &memEndpoint{}, MaxTxnBytes: maxMessage}); err == nil || !strings.Contains(err.Error(), "MaxTxnBytes") {
+		t.Fatalf("Open accepted a limit no message can carry: %v", err)
+	}
+}

@@ -133,8 +133,12 @@ type Config struct {
 	// Rand returns a non-negative pseudo-random int. It is the only source
 	// of randomness, so a seeded Rand makes a Node reproducible.
 	Rand func() int
-	// MaxBatch caps the entries in one append message (default 64).
-	MaxBatch int
+	// MaxBatch caps the entries in one append message (default 64) and
+	// MaxBatchBytes their total data size (default 1 MiB). A message always
+	// carries at least one entry however large it is, so the transport must
+	// accept MaxBatchBytes plus one entry of the largest size ever proposed.
+	MaxBatch      int
+	MaxBatchBytes int
 }
 
 // Errors returned by Propose and ReadIndex.
@@ -237,6 +241,9 @@ func New(cfg Config, st Storage) (*Node, error) {
 	}
 	if cfg.MaxBatch <= 0 {
 		cfg.MaxBatch = 64
+	}
+	if cfg.MaxBatchBytes <= 0 {
+		cfg.MaxBatchBytes = 1 << 20
 	}
 	n := &Node{cfg: cfg, st: st}
 	n.term, n.vote = st.HardState()
@@ -504,13 +511,21 @@ func (n *Node) sendAppend(out []Message, to NodeID) []Message {
 	if hi > next+uint64(n.cfg.MaxBatch) {
 		hi = next + uint64(n.cfg.MaxBatch)
 	}
+	// Entries are read one at a time so a follower that is far behind does
+	// not make the leader load more than one batch of data.
 	var entries []Entry
-	if hi > next {
-		var err error
-		if entries, err = n.st.Entries(next, hi); err != nil {
+	size := 0
+	for i := next; i < hi; i++ {
+		es, err := n.st.Entries(i, i+1)
+		if err != nil {
 			n.fail(err)
 			return out
 		}
+		size += len(es[0].Data)
+		if len(entries) > 0 && size > n.cfg.MaxBatchBytes {
+			break
+		}
+		entries = append(entries, es[0])
 	}
 	return append(out, Message{Type: MsgApp, From: n.cfg.ID, To: to, Term: n.term,
 		PrevIndex: prev, PrevTerm: prevTerm, Entries: entries, Commit: n.commit, ReadSeq: n.readSeq})

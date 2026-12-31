@@ -23,6 +23,11 @@ type statement struct {
 
 const txnVersion = 1
 
+// statementOverhead is more than encodeTxn adds to a statement's text: two
+// length prefixes and the command tag. Sessions use it to bound the size of
+// the entry they will propose.
+const statementOverhead = 64
+
 func encodeTxn(stmts []statement) []byte {
 	b := []byte{txnVersion}
 	b = binary.AppendUvarint(b, uint64(len(stmts)))
