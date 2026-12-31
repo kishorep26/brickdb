@@ -289,6 +289,9 @@ type Checkpoint struct{}
 // ShowTables lists tables.
 type ShowTables struct{}
 
+// ShowCluster reports this node's view of the replication cluster.
+type ShowCluster struct{}
+
 func (*CreateTable) stmt() {}
 func (*CreateIndex) stmt() {}
 func (*DropTable) stmt()   {}
@@ -302,6 +305,7 @@ func (*Rollback) stmt()    {}
 func (*Explain) stmt()     {}
 func (*Checkpoint) stmt()  {}
 func (*ShowTables) stmt()  {}
+func (*ShowCluster) stmt() {}
 
 func (s *CreateTable) String() string {
 	var cols []string
@@ -455,3 +459,5 @@ func (*Rollback) String() string   { return "ROLLBACK" }
 func (s *Explain) String() string  { return "EXPLAIN " + s.Stmt.String() }
 func (*Checkpoint) String() string { return "CHECKPOINT" }
 func (*ShowTables) String() string { return "SHOW TABLES" }
+
+func (*ShowCluster) String() string { return "SHOW CLUSTER" }

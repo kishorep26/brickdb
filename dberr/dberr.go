@@ -30,6 +30,17 @@ const (
 	NoActiveTransaction     = "25P01"
 	InvalidTransactionState = "25000"
 	InternalError           = "XX000"
+
+	// Used by the replication layer.
+	ReadOnlyTransaction  = "25006" // this node is not the leader
+	InFailedTransaction  = "25P02" // the transaction was aborted; end it first
+	SerializationFailure = "40001" // aborted by the cluster; safe to retry
+	ResolutionUnknown    = "08007" // the commit may or may not have happened
+	CannotConnectNow     = "57P03" // no leader, or no quorum, right now
+	AdminShutdown        = "57P01"
+	DataCorrupted        = "XX001"
+	LockNotAvailable     = "55P03"
+	IOError              = "58030"
 )
 
 // Error is an error with a SQLSTATE code.

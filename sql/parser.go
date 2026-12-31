@@ -186,6 +186,12 @@ func (p *parser) statement() (Statement, error) {
 		return &Checkpoint{}, nil
 	case "SHOW":
 		p.next()
+		// CLUSTER is matched as an identifier so it does not become a
+		// reserved word.
+		if t := p.peek(); t.Kind == TIdent && t.Text == "cluster" {
+			p.next()
+			return &ShowCluster{}, nil
+		}
 		if err := p.expectKw("TABLES"); err != nil {
 			return nil, err
 		}

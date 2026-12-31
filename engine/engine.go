@@ -304,7 +304,7 @@ func (s *Session) endTx(commit bool) error {
 
 func lockMode(st sql.Statement) txn.Mode {
 	switch st.(type) {
-	case *sql.Select, *sql.Explain, *sql.ShowTables:
+	case *sql.Select, *sql.Explain, *sql.ShowTables, *sql.ShowCluster:
 		return txn.Shared
 	}
 	return txn.Exclusive
@@ -468,6 +468,8 @@ func (s *Session) run(st sql.Statement, t *txn.Txn) (*Result, error) {
 		return &Result{Tag: fmt.Sprintf("DELETE %d", n)}, err
 	case *sql.Checkpoint:
 		return &Result{Tag: "CHECKPOINT"}, db.mgr.Checkpoint()
+	case *sql.ShowCluster:
+		return nil, dberr.New(dberr.FeatureNotSupported, "this server is not part of a cluster")
 	}
 	return nil, dberr.New(dberr.FeatureNotSupported, "unsupported statement: %s", st.String())
 }
