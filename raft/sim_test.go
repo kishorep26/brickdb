@@ -24,7 +24,8 @@ import (
 //   - Election safety: at most one leader per term.
 //   - Log matching: if two logs hold an entry with the same index and term,
 //     the logs are identical up to that index.
-//   - Leader completeness: a leader's log holds every entry committed so far.
+//   - Leader completeness: a leader's log holds every entry that was
+//     committed in an earlier term than its own.
 //   - State machine safety: once any node reports an index committed, no node
 //     ever reports a different entry committed at that index.
 //
@@ -137,13 +138,16 @@ type sim struct {
 
 	leaders   map[uint64]NodeID
 	committed []Entry
-	maxCommit uint64
-	proposals map[string]*proposal
-	order     []string // proposal payloads in the order they were made
-	reads     []simRead
-	stats     simStats
-	chaos     bool
-	failure   error // a problem found outside check, such as an unreadable log
+	// commitTerm[i] is the term of the node on which committed[i] was first
+	// seen committed: the term the entry was committed in, or a later one.
+	commitTerm []uint64
+	maxCommit  uint64
+	proposals  map[string]*proposal
+	order      []string // proposal payloads in the order they were made
+	reads      []simRead
+	stats      simStats
+	chaos      bool
+	failure    error // a problem found outside check, such as an unreadable log
 }
 
 func newSim(seed int64, cfg simConfig) *sim {
@@ -411,8 +415,15 @@ func (s *sim) check(full bool) error {
 			if !seen {
 				s.leaders[n.Term()] = sn.id
 				s.stats.elections++
-				// Leader completeness, checked at the moment of election.
-				for _, e := range s.committed {
+				// Leader completeness, checked when the leader is first
+				// seen. It binds leaders of later terms only: a node may
+				// still win an old term, on votes that were slow to arrive,
+				// after a newer leader has committed entries it lacks. Such
+				// a leader is harmless, since no majority follows it.
+				for k, e := range s.committed {
+					if s.commitTerm[k] >= n.Term() {
+						continue
+					}
 					if t, ok := sn.st.Term(e.Index); !ok || t != e.Term {
 						return fmt.Errorf("leader completeness: node %d leads term %d without committed entry %d (term %d)",
 							sn.id, n.Term(), e.Index, e.Term)
@@ -440,6 +451,7 @@ func (s *sim) check(full bool) error {
 			for _, e := range es {
 				if e.Index == uint64(len(s.committed))+1 {
 					s.committed = append(s.committed, e)
+					s.commitTerm = append(s.commitTerm, n.Term())
 					continue
 				}
 				if !entryEqual(s.committed[e.Index-1], e) {
