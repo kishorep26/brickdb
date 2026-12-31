@@ -3,8 +3,10 @@
 //
 //	brickdb [-c SQL] [-pool N] [-nosync] [DBFILE]      interactive shell / script runner
 //	brickdb serve [-addr HOST:PORT] [DBFILE]            serve the PostgreSQL protocol
+//	brickdb serve -node N -peers 1=H:P,2=H:P,3=H:P [-addr HOST:PORT] DBFILE
+//	                                                    serve as one member of a replicated cluster
 //
-// DBFILE defaults to an in-memory database.
+// DBFILE defaults to an in-memory database (a cluster member needs a file).
 package main
 
 import (
@@ -17,14 +19,19 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/kishorep26/brickdb/cluster"
 	"github.com/kishorep26/brickdb/engine"
+	"github.com/kishorep26/brickdb/raft"
 	"github.com/kishorep26/brickdb/server"
 	"github.com/kishorep26/brickdb/sql"
 	"github.com/kishorep26/brickdb/types"
+	"github.com/kishorep26/brickdb/vfs"
 )
 
 func main() {
@@ -56,6 +63,11 @@ func serve(args []string) int {
 	maxConns := fs.Int("max-conns", 64, "maximum concurrent connections")
 	idle := fs.Duration("idle-timeout", 10*time.Minute, "close connections idle this long (0 = never)")
 	insecure := fs.Bool("insecure", false, "allow listening on a non-loopback address without a password")
+	nodeID := fs.Uint64("node", 0, "this node's id in a replicated cluster (enables replication)")
+	peersFlag := fs.String("peers", "", "replication addresses of every cluster member, as ID=HOST:PORT,...")
+	sqlPeers := fs.String("sql-peers", "", "client addresses of every member, as ID=HOST:PORT,... (used to tell clients where the leader is)")
+	raftAddr := fs.String("raft-addr", "", "address to listen on for replication (default: this node's entry in -peers)")
+	followerReads := fs.Bool("follower-reads", false, "answer reads on a node that is not the leader; such reads can be stale")
 	_ = fs.Parse(args)
 	password := os.Getenv("BRICKDB_PASSWORD") // an env var keeps it out of `ps` output
 	if host := hostOf(*addr); !isLoopback(host) && password == "" && !*insecure {
@@ -75,14 +87,31 @@ func serve(args []string) int {
 		fmt.Fprintln(os.Stderr, "brickdb:", err)
 		return 1
 	}
+	logger := log.New(os.Stderr, "brickdb: ", log.LstdFlags)
+	srvCfg := server.Config{Password: password, MaxConns: *maxConns, IdleTimeout: *idle}
+	var srv *server.Server
+	stopCluster := func() {}
+	if *nodeID != 0 {
+		member, err := joinCluster(db, path, clusterFlags{id: raft.NodeID(*nodeID), peers: *peersFlag, sqlPeers: *sqlPeers,
+			raftAddr: *raftAddr, followerReads: *followerReads, insecure: *insecure}, logger)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "brickdb:", err)
+			_ = db.Close()
+			return 2
+		}
+		stopCluster = member.close
+		srv = server.NewWithSessions(func() server.Session { return member.node.NewSession() }, srvCfg)
+	} else {
+		srv = server.NewWithConfig(db, srvCfg)
+	}
 	ln, err := net.Listen("tcp", *addr)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "brickdb:", err)
+		stopCluster()
 		_ = db.Close()
 		return 1
 	}
-	srv := server.NewWithConfig(db, server.Config{Password: password, MaxConns: *maxConns, IdleTimeout: *idle})
-	srv.Logger = log.New(os.Stderr, "brickdb: ", log.LstdFlags)
+	srv.Logger = logger
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
 	go func() {
@@ -92,6 +121,7 @@ func serve(args []string) int {
 	fmt.Fprintf(os.Stderr, "brickdb: serving %s on %s (connect with: psql -h %s -p %s)\n",
 		path, ln.Addr(), hostOf(ln.Addr().String()), portOf(ln.Addr().String()))
 	err = srv.Serve(ln)
+	stopCluster()
 	if cerr := db.Close(); err == nil {
 		err = cerr
 	}
@@ -100,6 +130,99 @@ func serve(args []string) int {
 		return 1
 	}
 	return 0
+}
+
+type clusterFlags struct {
+	id            raft.NodeID
+	peers         string
+	sqlPeers      string
+	raftAddr      string
+	followerReads bool
+	insecure      bool
+}
+
+type clusterMember struct {
+	node  *cluster.Node
+	close func()
+}
+
+// parsePeers parses "1=host:port,2=host:port".
+func parsePeers(s string) (map[raft.NodeID]string, error) {
+	out := map[raft.NodeID]string{}
+	for _, part := range strings.Split(s, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		id, addr, ok := strings.Cut(part, "=")
+		n, err := strconv.ParseUint(strings.TrimSpace(id), 10, 64)
+		if !ok || err != nil || n == 0 {
+			return nil, fmt.Errorf("bad peer %q: want ID=HOST:PORT with a positive ID", part)
+		}
+		if _, _, err := net.SplitHostPort(addr); err != nil {
+			return nil, fmt.Errorf("bad peer %q: %w", part, err)
+		}
+		if _, dup := out[raft.NodeID(n)]; dup {
+			return nil, fmt.Errorf("peer %d is listed twice", n)
+		}
+		out[raft.NodeID(n)] = addr
+	}
+	return out, nil
+}
+
+// joinCluster starts this process as one member of a replicated cluster on
+// the already open database.
+func joinCluster(db *engine.DB, path string, f clusterFlags, logger *log.Logger) (*clusterMember, error) {
+	if path == ":memory:" {
+		return nil, errors.New("a cluster member needs a database file: a node that forgets its log and its vote when it restarts can break the cluster's guarantees")
+	}
+	peers, err := parsePeers(f.peers)
+	if err != nil {
+		return nil, fmt.Errorf("-peers: %w", err)
+	}
+	if peers[f.id] == "" {
+		return nil, fmt.Errorf("-peers must list every member, including this node (%d)", f.id)
+	}
+	sqlAddrs, err := parsePeers(f.sqlPeers)
+	if err != nil {
+		return nil, fmt.Errorf("-sql-peers: %w", err)
+	}
+	listen := f.raftAddr
+	if listen == "" {
+		listen = peers[f.id]
+	}
+	if !isLoopback(hostOf(listen)) && !f.insecure {
+		return nil, fmt.Errorf("refusing to accept replication connections on %s: they are neither authenticated nor encrypted. "+
+			"Pass -insecure on a network you trust", listen)
+	}
+	ids := make([]raft.NodeID, 0, len(peers))
+	for id := range peers {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	st, err := raft.OpenFileStorage(vfs.OS{}, path+".raft.wal")
+	if err != nil {
+		return nil, err
+	}
+	ln, err := net.Listen("tcp", listen)
+	if err != nil {
+		_ = st.Close()
+		return nil, err
+	}
+	tr := cluster.NewTCPTransport(f.id, ln, peers)
+	tr.Logger = logger
+	node, err := cluster.Open(db, st, cluster.Config{ID: f.id, Peers: ids, SQLAddrs: sqlAddrs, Transport: tr,
+		FollowerReads: f.followerReads, Logger: logger})
+	if err != nil {
+		_ = ln.Close()
+		_ = st.Close()
+		return nil, err
+	}
+	logger.Printf("node %d of %d, replicating on %s", f.id, len(ids), ln.Addr())
+	return &clusterMember{node: node, close: func() {
+		_ = node.Close()
+		_ = st.Close()
+	}}, nil
 }
 
 func hostOf(a string) string { h, _, _ := net.SplitHostPort(a); return h }

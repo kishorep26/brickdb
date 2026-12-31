@@ -85,11 +85,22 @@ func (c *Config) defaults() {
 	}
 }
 
+// Session is one client's session as the server uses it. *engine.Session
+// implements it, and so does a session of a replicated node.
+type Session interface {
+	// ExecStream executes one statement, streaming SELECT rows to sink.
+	ExecStream(st sql.Statement, sink engine.RowSink) (*engine.Result, error)
+	// InTransaction reports whether an explicit transaction is open.
+	InTransaction() bool
+	// Close rolls back any open transaction.
+	Close() error
+}
+
 // Server accepts PostgreSQL-protocol connections.
 type Server struct {
-	db     *engine.DB
-	cfg    Config
-	Logger *log.Logger
+	newSession func() Session
+	cfg        Config
+	Logger     *log.Logger
 
 	mu     sync.Mutex
 	ln     net.Listener
@@ -104,8 +115,15 @@ func New(db *engine.DB) *Server { return NewWithConfig(db, Config{}) }
 
 // NewWithConfig returns a server for db.
 func NewWithConfig(db *engine.DB, cfg Config) *Server {
+	return NewWithSessions(func() Session { return db.NewSession() }, cfg)
+}
+
+// NewWithSessions returns a server whose connections each get a session from
+// newSession. It is how a replicated node is served: its sessions route
+// statements through the cluster instead of straight to the local engine.
+func NewWithSessions(newSession func() Session, cfg Config) *Server {
 	cfg.defaults()
-	return &Server{db: db, cfg: cfg, conns: map[net.Conn]bool{}, Logger: log.New(io.Discard, "", 0)}
+	return &Server{newSession: newSession, cfg: cfg, conns: map[net.Conn]bool{}, Logger: log.New(io.Discard, "", 0)}
 }
 
 // Serve accepts connections on ln until Close is called.
@@ -184,7 +202,7 @@ type conn struct {
 	c   net.Conn
 	r   *bufio.Reader
 	w   *bufio.Writer
-	ss  *engine.Session
+	ss  Session
 	cfg Config
 }
 
@@ -197,7 +215,7 @@ func (s *Server) handle(nc net.Conn, id uint32) {
 		return
 	}
 	_ = nc.SetDeadline(time.Time{})
-	c.ss = s.db.NewSession()
+	c.ss = s.newSession()
 	defer func() { _ = c.ss.Close() }()
 	s.Logger.Printf("conn %d (%s): ready", id, nc.RemoteAddr())
 	inError := false // extended protocol: skip until Sync after an error
