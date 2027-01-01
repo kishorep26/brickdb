@@ -3,11 +3,33 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>BrickDB Playground</title>
+<title>BrickDB: a small database engine in your browser</title>
+<meta name="description" content="BrickDB is a small relational database engine written from scratch in Go. This page runs the real engine in your browser, in memory.">
+<meta name="author" content="Kishore Prashanth">
+<link rel="canonical" href="https://brickdb-nu.vercel.app/">
+<link rel="icon" href="/favicon.ico" sizes="48x48">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#fafaf9" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#1c1917" media="(prefers-color-scheme: dark)">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="BrickDB">
+<meta property="og:title" content="BrickDB: a small database engine in your browser">
+<meta property="og:description" content="BrickDB is a small relational database engine written from scratch in Go. This page runs the real engine in your browser, in memory.">
+<meta property="og:url" content="https://brickdb-nu.vercel.app/">
+<meta property="og:image" content="https://brickdb-nu.vercel.app/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="BrickDB. A small relational database engine written from scratch in Go.">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="BrickDB: a small database engine in your browser">
+<meta name="twitter:description" content="BrickDB is a small relational database engine written from scratch in Go. This page runs the real engine in your browser, in memory.">
+<meta name="twitter:image" content="https://brickdb-nu.vercel.app/og.png">
 <style>
-  :root { --bg:#fafaf9; --fg:#1c1917; --muted:#78716c; --line:#e7e5e4; --accent:#b45309; --panel:#ffffff; --err:#b91c1c; }
+  :root { --bg:#fafaf9; --fg:#1c1917; --muted:#6b645f; --line:#e7e5e4; --accent:#b45309; --panel:#ffffff; --err:#b91c1c; --on-accent:#ffffff; }
   @media (prefers-color-scheme: dark) {
-    :root { --bg:#1c1917; --fg:#f5f5f4; --muted:#a8a29e; --line:#44403c; --accent:#f59e0b; --panel:#292524; --err:#f87171; }
+    :root { --bg:#1c1917; --fg:#f5f5f4; --muted:#a8a29e; --line:#44403c; --accent:#f59e0b; --panel:#292524; --err:#f87171; --on-accent:#1c1917; }
   }
   * { box-sizing: border-box; }
   body { margin:0; background:var(--bg); color:var(--fg); font:15px/1.5 system-ui, sans-serif; }
@@ -17,9 +39,16 @@
   textarea { width:100%; min-height:140px; padding:12px; font:14px/1.45 ui-monospace, Menlo, monospace;
              background:var(--panel); color:var(--fg); border:1px solid var(--line); border-radius:8px; resize:vertical; }
   .bar { display:flex; gap:8px; align-items:center; margin:8px 0 16px; flex-wrap:wrap; }
-  button { background:var(--accent); color:#fff; border:0; border-radius:6px; padding:8px 14px; font-weight:600; cursor:pointer; }
+  button { background:var(--accent); color:var(--on-accent); border:0; border-radius:6px; padding:8px 14px; font-weight:600; cursor:pointer; }
   button.secondary { background:transparent; color:var(--fg); border:1px solid var(--line); }
-  #status { color:var(--muted); font-size:13px; }
+  button:disabled { opacity:.6; cursor:default; }
+  :focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+  a { color:inherit; }
+  header { max-width:960px; margin:0 auto; padding:16px 16px 0; display:flex; gap:16px; flex-wrap:wrap; }
+  header a:first-child { font-weight:600; margin-right:auto; text-decoration:none; }
+  footer { max-width:960px; margin:0 auto; padding:16px; border-top:1px solid var(--line); color:var(--muted); font-size:14px; }
+  label { display:block; font-weight:600; margin-bottom:6px; }
+  #status { color:var(--muted); font-size:14px; }
   .out { margin-bottom:16px; }
   .tag { color:var(--muted); font:12px ui-monospace, Menlo, monospace; }
   .err { color:var(--err); font:13px ui-monospace, Menlo, monospace; white-space:pre-wrap; }
@@ -32,9 +61,16 @@
 <script defer src="/_vercel/insights/script.js"></script>
 </head>
 <body>
+<header>
+  <a href="/">BrickDB</a>
+  <a href="https://github.com/kishorep26/brickdb">Source code</a>
+  <a href="https://kishore-prashanth.vercel.app/">Portfolio</a>
+</header>
 <main>
-  <h1>BrickDB Playground</h1>
+  <h1>BrickDB in your browser</h1>
   <p class="lead">The BrickDB engine (pages, buffer pool, B+trees, WAL, SQL planner and executor) compiled to WebAssembly and running in your browser against an in-memory file system. Ctrl/Cmd+Enter runs the query.</p>
+  <p class="lead">This demo is one engine in memory: nothing is saved when you close the page, and it does not show crash recovery from disk or replication. Both are in the <a href="https://github.com/kishorep26/brickdb#testing">source and its tests</a>.</p>
+  <label for="sql">SQL to run</label>
   <textarea id="sql" spellcheck="false">create table users (id int primary key, name text not null, age int);
 create index users_age on users (age);
 insert into users values (1, 'ada', 36), (2, 'linus', 28), (3, 'grace', 45);
@@ -43,10 +79,15 @@ explain select name from users where age between 30 and 40;</textarea>
   <div class="bar">
     <button id="run" disabled>Run</button>
     <button id="stats" class="secondary" disabled>Engine stats</button>
-    <span id="status">Loading engine…</span>
+    <button id="reload" class="secondary" hidden>Reload engine</button>
+    <span id="status" role="status">Loading engine…</span>
   </div>
-  <div id="results"></div>
+  <div id="results" role="region" aria-label="Results" aria-live="polite"></div>
+  <noscript><p>This page needs JavaScript and WebAssembly to run the engine. The <a href="https://github.com/kishorep26/brickdb">source code</a> can be read without them.</p></noscript>
 </main>
+<footer>
+  Made by Kishore Prashanth. <a href="https://github.com/kishorep26/brickdb">Source code</a>, <a href="https://github.com/kishorep26/brickdb/blob/main/LICENSE">MIT licence</a>, <a href="https://github.com/kishorep26/brickdb#limitations-whats-not-supported">limitations</a>, <a href="https://kishore-prashanth.vercel.app/">portfolio</a>.
+</footer>
 <script src="wasm_exec.js"></script>
 <script>
 const $ = (id) => document.getElementById(id);
@@ -68,21 +109,59 @@ function render(resp) {
   $("results").innerHTML = html;
   $("status").textContent = resp.inTransaction ? "Inside a transaction (COMMIT or ROLLBACK to end it)" : "Ready";
 }
-function run() {
-  const t0 = performance.now();
-  const resp = JSON.parse(globalThis.brickdbExec($("sql").value));
-  render(resp);
-  $("status").textContent += " · " + (performance.now() - t0).toFixed(1) + " ms";
+function enable(on) { $("run").disabled = !on; $("stats").disabled = !on; }
+function fail(message, error) {
+  enable(false);
+  $("reload").hidden = false;
+  $("status").textContent = message;
+  console.error(error);
 }
-const go = new Go();
-WebAssembly.instantiateStreaming(fetch("brickdb.wasm"), go.importObject).then((r) => {
-  go.run(r.instance);
-  $("run").disabled = false;
-  $("stats").disabled = false;
-  $("status").textContent = "Ready";
-}).catch((e) => { $("status").textContent = "Failed to load engine: " + e; });
+// The engine runs on this page's thread. If it stops, every later call fails,
+// so offer a fresh one instead of a button that does nothing.
+function call(f) {
+  try { return f(); }
+  catch (e) { fail("The engine stopped. Reload it to start again with an empty database.", e); }
+}
+function run() {
+  if ($("run").disabled) return;
+  const t0 = performance.now();
+  const resp = call(() => JSON.parse(globalThis.brickdbExec($("sql").value)));
+  if (!resp) return;
+  render(resp);
+  $("status").textContent += ", " + (performance.now() - t0).toFixed(1) + " ms";
+}
+// Passes the download through while showing how much has arrived.
+function counted(res) {
+  if (!res.ok) throw new Error("brickdb.wasm answered " + res.status);
+  let got = 0;
+  const count = new TransformStream({ transform(chunk, out) {
+    got += chunk.byteLength;
+    $("status").textContent = "Loading engine… " + (got / 1e6).toFixed(1) + " MB";
+    out.enqueue(chunk);
+  } });
+  return new Response(res.body.pipeThrough(count), { headers: { "Content-Type": "application/wasm" } });
+}
+async function boot() {
+  enable(false);
+  $("reload").hidden = true;
+  $("status").textContent = "Loading engine…";
+  try {
+    const go = new Go();
+    const r = await WebAssembly.instantiateStreaming(fetch("brickdb.wasm").then(counted), go.importObject);
+    go.run(r.instance).then(() => fail("The engine stopped. Reload it to start again with an empty database."));
+    enable(true);
+    $("status").textContent = "Ready";
+  } catch (e) {
+    fail("The engine could not be loaded. Check your connection, then press Reload engine.", e);
+  }
+}
+boot();
+$("reload").onclick = boot;
 $("run").onclick = run;
-$("stats").onclick = () => { $("results").innerHTML = '<div class="tag">' + esc(globalThis.brickdbStats()) + "</div>"; };
+$("stats").onclick = () => {
+  const stats = call(() => globalThis.brickdbStats());
+  if (stats) $("results").innerHTML = '<div class="tag">' + esc(stats) + "</div>";
+};
 $("sql").addEventListener("keydown", (e) => { if ((e.metaKey || e.ctrlKey) && e.key === "Enter") run(); });
 </script>
 </body>
