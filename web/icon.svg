@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+  <title>BrickDB</title>
+  <desc>Three courses of bricks, the top one still being laid.</desc>
+  <style>.i{fill:#12231B}@media (prefers-color-scheme:dark){.i{fill:#DCE6DD}}</style>
+  <path class="i" d="M1 1h4v4h-4z"/>
+  <path class="i" d="M1 6h9v4h-9z"/>
+  <path class="i" d="M11 6h4v4h-4z"/>
+  <path class="i" d="M1 11h4v4h-4z"/>
+  <path class="i" d="M6 11h9v4h-9z"/>
+</svg>
